@@ -3,6 +3,7 @@
 覆盖 pytdxdata 1.0.0 全部对外接口：
 - `TdxData` 全部 35 个统一聚合方法（标的清单 / 报价 / K线 / 指标 / 逐笔 / 分时 /
   基本面 / 市场统计 / 板块 / 指数成分成交汇总 / 服务器文件 / 小数位同步 / Arrow & Parquet 导出）
+- `tdx_ddb.get_bars`（DolphinDB 本地行情与前/后复权读取：`/ddb/bars`、`/ddb/bars/{symbol}`）
 - `pytdxdata.frames`（Polars / Pandas DataFrame 输出）
 - `pytdxdata._native` & `pytdxdata.fields`（Rust 扩展信息与 142 字段字典）
 - `pytdxdata.raw.TdxSession`（41 个底层协议 Cmd 1:1 直通）
@@ -20,11 +21,13 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import inspect
 import json
 import math
 import os
+import sys
 import tempfile
 import time
 from contextlib import asynccontextmanager
@@ -51,6 +54,16 @@ from pytdxdata.models import Adjust, ExMarket, KlinePeriod, Market
 from pytdxdata.pool.connection import TdxConnection
 from pytdxdata.pool.ex_connection import ExTdxConnection
 from pytdxdata.symbols import parse_symbol
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+import pandas as pd
+
+from tdx_ddb import DdbConfig
+from tdx_ddb import get_bars as ddb_get_bars
+from tdx_ddb.config import parse_period as parse_ddb_period
 
 # CLI 同款周期别名 -> KlinePeriod（含 YEAR_ALT）
 _PERIODS: dict[str, KlinePeriod] = {
@@ -157,6 +170,21 @@ def _adjust(value: str) -> Adjust:
     return _ADJUSTS[value]
 
 
+def _ddb_period(value: str) -> KlinePeriod:
+    key = value.strip().lower()
+    if key in _PERIODS:
+        return _PERIODS[key]
+    _, kp = parse_ddb_period(value)
+    return kp
+
+
+def _ddb_fq_mode(value: str) -> str:
+    key = value.strip().lower()
+    if key not in ("tdx", "ratio"):
+        raise HTTPException(400, f"未知 fq_mode={value!r}，可选：['ratio', 'tdx']")
+    return key
+
+
 def _parse_fields(fields: str | None) -> list[int] | None:
     if not fields:
         return None
@@ -227,6 +255,27 @@ def _serialize_bar(b) -> dict[str, Any]:
         "settle": b.settle,
         "position": b.position,
     }
+
+
+def _serialize_ddb_bars(df: Any) -> list[dict[str, Any]]:
+    if df is None or df.empty:
+        return []
+    rows: list[dict[str, Any]] = []
+    for rec in df.to_dict(orient="records"):
+        item: dict[str, Any] = {}
+        for k, v in rec.items():
+            if v is None or pd.isna(v):
+                item[k] = None
+            elif hasattr(v, "strftime"):
+                fmt = "%Y-%m-%d" if k == "trading_date" else "%Y-%m-%d %H:%M:%S"
+                item[k] = v.strftime(fmt)
+            else:
+                val = v.item() if hasattr(v, "item") else v
+                if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+                    val = None
+                item[k] = val
+        rows.append(item)
+    return rows
 
 
 def _serialize_minute(m) -> dict[str, Any]:
@@ -463,6 +512,96 @@ async def kline(
         pipeline=pipeline,
     )
     return jsonable_encoder([_serialize_bar(b) for b in bars])
+
+
+# ---------- DolphinDB 本地行情与复权读取 (tdx_ddb.get_bars) ----------
+
+async def _query_ddb_bars(
+    symbols: str | list[str],
+    *,
+    period: str,
+    start: int,
+    count: int | None,
+    adjust: str,
+    start_date: str | None,
+    end_date: str | None,
+    fq_mode: str,
+    round_digits: int | None,
+) -> list[dict[str, Any]]:
+    kp = _ddb_period(period)
+    adj = _adjust(adjust)
+    mode = _ddb_fq_mode(fq_mode)
+    s_dt = _parse_dt(start_date, "start_date")
+    e_dt = _parse_dt(end_date, "end_date")
+    cfg = DdbConfig.from_env()
+    df = await asyncio.to_thread(
+        ddb_get_bars,
+        symbols,
+        kp,
+        start=start,
+        count=count,
+        adjust=adj,
+        start_date=s_dt,
+        end_date=e_dt,
+        fq_mode=mode,  # type: ignore[arg-type]
+        round_digits=round_digits,
+        config=cfg,
+    )
+    return _serialize_ddb_bars(df)
+
+
+@app.get("/ddb/bars", summary="批量读取 DolphinDB 本地 K线（支持本地前/后复权）")
+async def ddb_bars_batch(
+    symbols: str = Query(..., description="逗号分隔，如 sz000001,sh600000"),
+    period: str = Query("day", description="day/min1/min5/min30 等（兼容 min_1/min_5 等写法）"),
+    start: int = Query(0, ge=0, description="起始偏移（未传日期区间且 count 指定时从最新倒数）"),
+    count: int | None = Query(None, ge=0, description="返回条数；不传且无日期区间时返回全部历史"),
+    adjust: str = Query("none", description="none / qfq(前复权) / hfq(后复权)"),
+    start_date: str | None = Query(None, description="开始日期/时间（YYYYMMDD / YYYY-MM-DD / ISO8601）"),
+    end_date: str | None = Query(None, description="结束日期/时间（YYYYMMDD / YYYY-MM-DD / ISO8601）"),
+    fq_mode: str = Query("tdx", description="复权算法：tdx(通达信精确递推) / ratio(等比复权因子)"),
+    round_digits: int | None = Query(None, ge=0, le=8, description="价格小数位四舍五入位数"),
+):
+    symbol_list = _split_symbols(symbols)
+    rows = await _query_ddb_bars(
+        symbol_list,
+        period=period,
+        start=start,
+        count=count,
+        adjust=adjust,
+        start_date=start_date,
+        end_date=end_date,
+        fq_mode=fq_mode,
+        round_digits=round_digits,
+    )
+    return jsonable_encoder(rows)
+
+
+@app.get("/ddb/bars/{symbol}", summary="单标的读取 DolphinDB 本地 K线（支持本地前/后复权）")
+async def ddb_bars(
+    symbol: str,
+    period: str = Query("day", description="day/min1/min5/min30 等（兼容 min_1/min_5 等写法）"),
+    start: int = Query(0, ge=0, description="起始偏移（未传日期区间且 count 指定时从最新倒数）"),
+    count: int | None = Query(None, ge=0, description="返回条数；不传且无日期区间时返回全部历史"),
+    adjust: str = Query("none", description="none / qfq(前复权) / hfq(后复权)"),
+    start_date: str | None = Query(None, description="开始日期/时间（YYYYMMDD / YYYY-MM-DD / ISO8601）"),
+    end_date: str | None = Query(None, description="结束日期/时间（YYYYMMDD / YYYY-MM-DD / ISO8601）"),
+    fq_mode: str = Query("tdx", description="复权算法：tdx(通达信精确递推) / ratio(等比复权因子)"),
+    round_digits: int | None = Query(None, ge=0, le=8, description="价格小数位四舍五入位数"),
+):
+    _check_symbol(symbol)
+    rows = await _query_ddb_bars(
+        symbol,
+        period=period,
+        start=start,
+        count=count,
+        adjust=adjust,
+        start_date=start_date,
+        end_date=end_date,
+        fq_mode=fq_mode,
+        round_digits=round_digits,
+    )
+    return jsonable_encoder(rows)
 
 
 @app.get("/indicators", summary="批量 K线 + 技术指标（MACD/KDJ/RSI/BOLL/MA/EMA）")

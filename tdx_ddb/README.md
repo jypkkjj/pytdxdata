@@ -251,3 +251,19 @@ df_qfq = get_bars("sz000001", "day", count=800, adjust="qfq", round_digits=2, co
   docker compose exec pytdxdata python -m tdx_ddb --host host.docker.internal --port 8848 init
   ```
 - **Rust 原生扩展与缓存隔离**：容器内通过 `PYTDXDATA_NATIVE_SO=/opt/native/_core.abi3.so` 加载 Linux 版 Rust 扩展，不与宿主机 `.so` 冲突；`TDX_CACHE_DIR` 默认指向 Docker 独立命名卷 `/var/cache/pytdxdata/...`，避免与宿主机 `./tdx_cache` 发生 SQLite WAL 锁竞争。
+
+### 4.4 通过 FastAPI / RPC 远程读取 `tdx_ddb.get_bars`
+
+[fastapi_server.py](../examples/fastapi_server.py) 与 [rpc_server.py](../examples/rpc_server.py) 已内置对 `tdx_ddb.get_bars` 的封装（服务端自动通过 `DdbConfig.from_env()` 连接 DolphinDB），客户端无需安装 `dolphindb`：
+
+- **FastAPI HTTP（默认端口 `16667`）**：
+  ```bash
+  curl -s "http://192.168.50.184:16667/ddb/bars/sz000001?period=day&count=800&adjust=qfq&round_digits=2"
+  curl -s "http://192.168.50.184:16667/ddb/bars?symbols=sz000001,sh880823&period=min_5&start_date=2026-11-01"
+  ```
+- **RPC 客户端（默认端口 `16668`，支持 Python 3.8.5+）**：
+  ```python
+  from rpc_client import RpcClient
+  tdx = RpcClient("192.168.50.184", 16668)
+  bars = tdx.ddb_get_bars("sz000001", period="day", count=800, adjust="qfq", round_digits=2)
+  ```

@@ -329,6 +329,80 @@ def test_kline_single_and_batch(client):
     assert isinstance(dated, list)
 
 
+def test_ddb_bars_single_and_batch(client, server_mod, monkeypatch):
+    import pandas as pd
+
+    captured = []
+
+    def fake_ddb_get_bars(symbols, period, **kwargs):
+        captured.append(((symbols, period), kwargs))
+        if period.name.startswith("MIN_"):
+            return pd.DataFrame([
+                {
+                    "symbol": "sz000001",
+                    "code": "000001",
+                    "open": 10.0,
+                    "high": 10.2,
+                    "low": 9.9,
+                    "close": 10.1,
+                    "vol": 1000.0,
+                    "amount": 10100.0,
+                    "datetime": pd.Timestamp("2026-11-27 14:55:00"),
+                    "trading_date": pd.Timestamp("2026-11-27"),
+                }
+            ])
+        return pd.DataFrame([
+            {
+                "symbol": "sz000001",
+                "code": "000001",
+                "open": 10.0,
+                "high": 10.5,
+                "low": 9.8,
+                "close": 10.25,
+                "vol": 5000.0,
+                "amount": float("nan"),
+                "trading_date": pd.Timestamp("2026-11-27"),
+            }
+        ])
+
+    monkeypatch.setattr(server_mod, "ddb_get_bars", fake_ddb_get_bars)
+
+    resp = client.get(
+        "/ddb/bars/sz000001?period=day&start=1&count=5&adjust=qfq&fq_mode=ratio&round_digits=2"
+    )
+    assert resp.status_code == 200
+    rows = resp.json()
+    assert rows == [
+        {
+            "symbol": "sz000001",
+            "code": "000001",
+            "open": 10.0,
+            "high": 10.5,
+            "low": 9.8,
+            "close": 10.25,
+            "vol": 5000.0,
+            "amount": None,
+            "trading_date": "2026-11-27",
+        }
+    ]
+    assert captured[0][0][0] == "sz000001"
+    assert captured[0][1]["count"] == 5
+    assert captured[0][1]["start"] == 1
+    assert captured[0][1]["fq_mode"] == "ratio"
+    assert captured[0][1]["round_digits"] == 2
+
+    batch = client.get(
+        "/ddb/bars?symbols=sz000001,sh600000&period=min_5&start_date=2026-11-20&end_date=2026-11-27"
+    )
+    assert batch.status_code == 200
+    b_rows = batch.json()
+    assert b_rows[0]["datetime"] == "2026-11-27 14:55:00"
+    assert b_rows[0]["trading_date"] == "2026-11-27"
+    assert captured[1][0][0] == ["sz000001", "sh600000"]
+    assert captured[1][1]["start_date"] == datetime.datetime.fromisoformat("2026-11-20")
+    assert captured[1][1]["end_date"] == datetime.datetime.fromisoformat("2026-11-27")
+
+
 def test_indicators_single_and_batch(client):
     sets = client.get('/indicators/sh600000?indicators=MACD,KDJ,MA&count=5&params={"MA":{"period":3}}').json()
     assert len(sets) == 1 and len(sets[0]["bars"]) == 5
@@ -483,6 +557,11 @@ def test_raw_endpoints(client):
     "/kline/sh600000?period=bad",
     "/kline/sh600000?adjust=bad",
     "/kline/sh600000?start_date=not-a-date",
+    "/ddb/bars/xx999",
+    "/ddb/bars/sh600000?period=bad",
+    "/ddb/bars/sh600000?adjust=bad",
+    "/ddb/bars/sh600000?fq_mode=bad",
+    "/ddb/bars/sh600000?start_date=not-a-date",
     "/quotes?symbols=xx999",
     "/quotes?symbols=sh600000&fields=zz",
     "/minutes/xx999",

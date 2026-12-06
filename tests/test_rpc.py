@@ -548,3 +548,83 @@ def test_rpc_exports_frames_raw_and_errors(rpc_mods, rpc_endpoint, tmp_path):
             tdx.get_bars("xx999")
         with pytest.raises(cli_mod.RpcRemoteError, match="ValueError"):
             tdx.call("no_such_method")
+
+
+def test_rpc_ddb_get_bars(rpc_mods, rpc_endpoint, monkeypatch):
+    import pandas as pd
+
+    srv_mod, cli_mod = rpc_mods
+    host, port = rpc_endpoint
+    captured = []
+
+    def fake_ddb_get_bars(symbols, period, **kwargs):
+        captured.append((symbols, period, kwargs))
+        if symbols == "xx999":
+            raise ValueError("无法识别标的: xx999")
+        if period.name == "MIN_5":
+            return pd.DataFrame([
+                {
+                    "symbol": "sz000001",
+                    "code": "000001",
+                    "open": 10.0,
+                    "high": 10.2,
+                    "low": 9.9,
+                    "close": 10.1,
+                    "vol": 1000.0,
+                    "amount": float("nan"),
+                    "datetime": pd.Timestamp("2026-11-27 14:55:00"),
+                    "trading_date": pd.Timestamp("2026-11-27"),
+                }
+            ])
+        return pd.DataFrame([
+            {
+                "symbol": "sz000001",
+                "code": "000001",
+                "open": 10.0,
+                "high": 10.5,
+                "low": 9.8,
+                "close": 10.25,
+                "vol": 5000.0,
+                "amount": 50000.0,
+                "trading_date": pd.Timestamp("2026-11-27"),
+            }
+        ])
+
+    monkeypatch.setattr(srv_mod, "ddb_get_bars", fake_ddb_get_bars)
+
+    with cli_mod.RpcClient(host, port) as tdx:
+        assert "ddb_get_bars" in tdx.methods()
+        rows = tdx.ddb_get_bars(
+            "sz000001",
+            period="day",
+            start=2,
+            count=10,
+            adjust="qfq",
+            fq_mode="ratio",
+            round_digits=2,
+        )
+        assert len(rows) == 1
+        assert rows[0].symbol == "sz000001"
+        assert rows[0]["trading_date"] == "2026-11-27"
+        assert rows[0].close == 10.25
+        assert captured[0][0] == "sz000001"
+        assert captured[0][2]["start"] == 2
+        assert captured[0][2]["count"] == 10
+        assert captured[0][2]["adjust"] == srv_mod.Adjust.QFQ
+        assert captured[0][2]["fq_mode"] == "ratio"
+        assert captured[0][2]["round_digits"] == 2
+
+        min_rows = tdx.ddb_get_bars(
+            ["sz000001", "sh600000"],
+            period="min_5",
+            start_date=datetime.datetime.fromisoformat("2026-11-20"),
+            end_date=datetime.datetime.fromisoformat("2026-11-27"),
+        )
+        assert min_rows[0].datetime == "2026-11-27 14:55:00"
+        assert min_rows[0].amount is None
+        assert captured[1][0] == ["sz000001", "sh600000"]
+        assert captured[1][2]["start_date"] == datetime.datetime.fromisoformat("2026-11-20")
+        assert captured[1][2]["end_date"] == datetime.datetime.fromisoformat("2026-11-27")
+
+        with pytest.raises(cli_mod.RpcRemoteError, match="ValueError"):
+            tdx.ddb_get_bars("xx999")

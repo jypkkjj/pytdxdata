@@ -2,7 +2,7 @@
 
 本套 RPC 实现由以下两个文件组成，**均零三方依赖**：
 
-- 服务端：[rpc_server.py](rpc_server.py)（基于 `pytdxdata 1.0.0` + Python 标准库 `asyncio`，运行在 Python ≥ 3.11 环境）
+- 服务端：[rpc_server.py](rpc_server.py)（基于 `pytdxdata 1.0.0` + `tdx_ddb` + Python 标准库 `asyncio`，运行在 Python ≥ 3.11 环境）
 - 客户端：[rpc_client.py](rpc_client.py)（仅用 Python 标准库，**兼容 Python 3.8.5+**，可直接复制到低版本 Python 项目中独立使用）
 
 ---
@@ -132,6 +132,17 @@ frame_data = tdx.frames_kline("sh600000", count=10, backend="polars")
 all_cmds = tdx.raw.commands()
 raw_q = tdx.raw.get_security_quotes(stocks=[(1, "600000")])
 raw_srv = tdx.raw.mac_server_info()
+
+# 13) DolphinDB 本地 K 线与复权读取（封装 tdx_ddb.get_bars，服务端通过 TDX_DDB_* 连接 DolphinDB）
+ddb_qfq = tdx.ddb_get_bars("sz000001", period="day", count=800, adjust="qfq", round_digits=2)
+ddb_min = tdx.ddb_get_bars(
+    ["sz000001", "sh880823"],
+    period="min_5",
+    start_date=datetime(2026, 11, 1),
+    end_date=datetime(2026, 12, 5),
+    adjust="hfq",
+    fq_mode="ratio",
+)
 
 tdx.close()
 ```

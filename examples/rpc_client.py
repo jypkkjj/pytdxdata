@@ -3,7 +3,7 @@
 特点：
 - **零第三方依赖**：仅依赖 Python 标准库（socket / json / struct / base64），可直接复制到 Python 3.8.5 环境单独使用。
 - **简洁调用**：接口签名与 `pytdxdata.TdxData` 对齐，支持位置/关键字参数、字符串或枚举周期。
-- **全接口覆盖**：涵盖 `TdxData` 全部 35 个统一方法、Parquet/Arrow 远程导出、DataFrame 列计划、字段字典与 `raw` 41 命令直通。
+- **全接口覆盖**：涵盖 `TdxData` 全部 35 个统一方法、`tdx_ddb.get_bars`（DolphinDB 本地行情与复权读取 `ddb_get_bars`）、Parquet/Arrow 远程导出、DataFrame 列计划、字段字典与 `raw` 41 命令直通。
 - **结果双访问**：返回值中的对象同时支持属性访问（`bar.close`）与字典访问（`bar["close"]`），可直接传给 `pandas.DataFrame(bars)`。
 
 用法示例::
@@ -31,9 +31,10 @@ import struct
 import sys
 import threading
 import types
+from collections.abc import Sequence
 from datetime import date, datetime
 from enum import IntEnum
-from typing import Any, Sequence
+from typing import Any
 
 _HEADER_STRUCT = struct.Struct(">I")
 _MAX_FRAME_BYTES = 128 * 1024 * 1024
@@ -436,6 +437,32 @@ class RpcClient:
             end_date=end_date,
             concurrency=concurrency,
             pipeline=pipeline,
+        )
+
+    def ddb_get_bars(
+        self,
+        symbols: str | Sequence[str],
+        period: int | str = KlinePeriod.DAY,
+        start: int = 0,
+        count: int | None = None,
+        adjust: int | str = Adjust.NONE,
+        start_date: Any = None,
+        end_date: Any = None,
+        fq_mode: str = "tdx",
+        round_digits: int | None = None,
+    ) -> list[RpcRecord]:
+        """从服务端连接的 DolphinDB 读取本地 K线并按需计算前/后复权（封装 ``tdx_ddb.get_bars``）。"""
+        return self.call(
+            "ddb_get_bars",
+            symbols,
+            period=period,
+            start=start,
+            count=count,
+            adjust=adjust,
+            start_date=start_date,
+            end_date=end_date,
+            fq_mode=fq_mode,
+            round_digits=round_digits,
         )
 
     def get_indicators(

@@ -1,6 +1,6 @@
 # pytdxdata 1.0.0 FastAPI HTTP 服务使用说明
 
-本文档对应 [fastapi_server.py](fastapi_server.py)，将 `pytdxdata 1.0.0` 的全部对外能力（`TdxData` 全量聚合接口、Rust 原生 Parquet 导出、DataFrame 列计划、142 字段字典、`raw.TdxSession` 41 个底层协议命令直通）封装为 HTTP 接口。
+本文档对应 [fastapi_server.py](fastapi_server.py)，将 `pytdxdata 1.0.0` 的全部对外能力（`TdxData` 全量聚合接口、`tdx_ddb.get_bars` DolphinDB 本地行情与复权查询、Rust 原生 Parquet 导出、DataFrame 列计划、142 字段字典、`raw.TdxSession` 41 个底层协议命令直通）封装为 HTTP 接口。
 
 > 数据来自通达信公开行情服务器，存在约 15 分钟延时，仅供技术研究与学习。
 
@@ -276,11 +276,26 @@ curl -s -X POST "http://192.168.50.184:16667/raw/get_ex_instrument_count" \
   -d '{}'
 ```
 
+### 3.10 DolphinDB 本地 K 线与复权查询（`tdx_ddb.get_bars`）
+
+服务端默认通过 `DdbConfig.from_env()` 读取 DolphinDB 连接配置（`TDX_DDB_HOST` / `TDX_DDB_PORT` / `TDX_DDB_USER` / `TDX_DDB_PASSWORD`）：
+
+```bash
+# 单标的读取 DolphinDB 日线并计算通达信前复权（最近 800 根，保留 2 位小数）
+curl -s "http://192.168.50.184:16667/ddb/bars/sz000001?period=day&count=800&adjust=qfq&round_digits=2"
+
+# 读取 5 分钟线并改用等比复权因子（fq_mode=ratio）
+curl -s "http://192.168.50.184:16667/ddb/bars/sz000001?period=min_5&count=500&adjust=qfq&fq_mode=ratio"
+
+# 批量按日期区间读取多只标的（period 同时兼容 min5 与 min_5 等写法；不传 count 与日期时返回全部历史）
+curl -s "http://192.168.50.184:16667/ddb/bars?symbols=sz000001,sh600000,sh880823&period=day&start_date=2024-01-01&adjust=hfq"
+```
+
 ---
 
 ## 4. 运行测试
 
 ```bash
-# 运行 FastAPI 服务测试（离线 mock，30 项用例）
+# 运行 FastAPI 服务测试（离线 mock，36 项用例）
 uv run --group demo pytest tests/test_fastapi_server.py -v
 ```

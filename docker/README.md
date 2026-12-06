@@ -24,6 +24,10 @@ docker compose ps
 docker compose exec pytdxdata python -m tdx_ddb --help
 docker compose exec pytdxdata python -c "from tdx_ddb import get_bars; print(get_bars('sz000001', 'day', count=3, adjust='qfq'))"
 
+# 通过 HTTP / RPC 远程读取容器所连 DolphinDB 中的 get_bars（宿主机或外部客户端均可调用）
+curl -s "http://127.0.0.1:16667/ddb/bars/sz000001?period=day&count=3&adjust=qfq"
+python examples/rpc_client.py  # 或在 Python 中调用 RpcClient("127.0.0.1", 16668).ddb_get_bars("sz000001", count=3, adjust="qfq")
+
 # 停止并移除容器（保留缓存卷）
 docker compose down
 ```

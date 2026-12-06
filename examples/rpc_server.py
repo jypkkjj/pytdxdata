@@ -2,6 +2,7 @@
 
 覆盖 pytdxdata 1.0.0 全部对外接口：
 - `TdxData` 全部 35 个统一聚合方法
+- `tdx_ddb.get_bars`（`ddb_get_bars`：从 DolphinDB 读取本地 K线并计算前/后复权）
 - `pytdxdata._native` & `pytdxdata.fields`（Rust 扩展状态与 142 字段字典）
 - `pytdxdata.frames`（Polars / Pandas 列计划转换）
 - `pytdxdata.raw.TdxSession`（41 个底层协议 Cmd 1:1 直通）
@@ -23,6 +24,7 @@ import logging
 import math
 import signal
 import struct
+import sys
 import tempfile
 import time
 from dataclasses import asdict, is_dataclass
@@ -53,6 +55,16 @@ from pytdxdata.models import (
 )
 from pytdxdata.pool.connection import TdxConnection
 from pytdxdata.pool.ex_connection import ExTdxConnection
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+import pandas as pd
+
+from tdx_ddb import DdbConfig
+from tdx_ddb import get_bars as ddb_get_bars
+from tdx_ddb.config import parse_period as parse_ddb_period
 
 log = logging.getLogger("pytdxdata.rpc_server")
 
@@ -91,6 +103,34 @@ def _parse_period(value: Any) -> KlinePeriod:
             return KlinePeriod(int(key))
         raise ValueError(f"未知 period={value!r}，可选：{sorted(_PERIODS)}")
     return KlinePeriod(int(value))
+
+
+def _parse_ddb_period(value: Any) -> KlinePeriod:
+    if isinstance(value, str) and value.strip().lower() in _PERIODS:
+        return _PERIODS[value.strip().lower()]
+    _, kp = parse_ddb_period(value)
+    return kp
+
+
+def _serialize_ddb_bars(df: Any) -> list[dict[str, Any]]:
+    if df is None or df.empty:
+        return []
+    rows: list[dict[str, Any]] = []
+    for rec in df.to_dict(orient="records"):
+        item: dict[str, Any] = {}
+        for k, v in rec.items():
+            if v is None or pd.isna(v):
+                item[k] = None
+            elif hasattr(v, "strftime"):
+                fmt = "%Y-%m-%d" if k == "trading_date" else "%Y-%m-%d %H:%M:%S"
+                item[k] = v.strftime(fmt)
+            else:
+                val = v.item() if hasattr(v, "item") else v
+                if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+                    val = None
+                item[k] = val
+        rows.append(item)
+    return rows
 
 
 def _parse_adjust(value: Any) -> Adjust | None:
@@ -286,6 +326,7 @@ class TdxRpcServer:
             "get_auction": self._rpc_get_auction,
             "get_capital_flow": self._rpc_get_capital_flow,
             "get_bars": self._rpc_get_bars,
+            "ddb_get_bars": self._rpc_ddb_get_bars,
             "get_indicators": self._rpc_get_indicators,
             "get_ticks": self._rpc_get_ticks,
             "get_minutes": self._rpc_get_minutes,
@@ -522,6 +563,40 @@ class TdxRpcServer:
             pipeline=pipeline,
         )
         return _encode_value(bars)
+
+    async def _rpc_ddb_get_bars(
+        self,
+        symbols: str | list[str],
+        period: int | str = KlinePeriod.DAY,
+        *,
+        start: int = 0,
+        count: int | None = None,
+        adjust: int | str | None = Adjust.NONE,
+        start_date: Any = None,
+        end_date: Any = None,
+        fq_mode: str = "tdx",
+        round_digits: int | None = None,
+    ) -> list[dict[str, Any]]:
+        adj = Adjust.NONE if adjust is None else _parse_adjust(adjust)
+        assert adj is not None
+        kp = _parse_ddb_period(period)
+        s_dt = _parse_dt(start_date)
+        e_dt = _parse_dt(end_date)
+        cfg = DdbConfig.from_env()
+        df = await asyncio.to_thread(
+            ddb_get_bars,
+            symbols,
+            kp,
+            start=start,
+            count=count,
+            adjust=adj,
+            start_date=s_dt,
+            end_date=e_dt,
+            fq_mode=fq_mode,  # type: ignore[arg-type]
+            round_digits=round_digits,
+            config=cfg,
+        )
+        return _serialize_ddb_bars(df)
 
     async def _rpc_get_indicators(
         self,
