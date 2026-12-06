@@ -98,6 +98,11 @@ python -m tdx_ddb -v bars --types index other --periods min_1 --mode all
 python -m tdx_ddb -v bars --types etf --periods min_1 --mode all
 python -m tdx_ddb -v bars --types stock --periods min_1 --mode all
 
+# 全量5 分钟线
+python -m tdx_ddb -v bars --types index other --periods min_5 --mode all
+python -m tdx_ddb -v bars --types etf --periods min_5 --mode all
+python -m tdx_ddb -v bars --types stock --periods min_5 --mode all
+
 # 下载保存 A 股（股票+ETF）除权除息历史
 python -m tdx_ddb -v xdxr --types stock etf
 
