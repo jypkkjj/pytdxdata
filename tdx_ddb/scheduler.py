@@ -1,4 +1,4 @@
-"""每日收盘后增量下载任务调度器：同步代码表、stock/index/etf 的日线/1分钟/5分钟 K 线与 xdxr。"""
+"""每日收盘后增量下载任务调度器：同步代码表、stock/index/etf 的日线/1分钟/5分钟/30分钟 K 线与 xdxr。"""
 from __future__ import annotations
 
 import argparse
@@ -121,7 +121,7 @@ def sync_after_close(
     config: DdbConfig | None = None,
     *,
     data_types: Sequence[str] = ("stock", "index", "etf"),
-    periods: Sequence[str] = ("day", "min_1", "min_5"),
+    periods: Sequence[str] = ("day", "min_1", "min_5", "min_30"),
     include_xdxr: bool = True,
     xdxr_types: Sequence[str] = ("stock", "etf"),
     show_progress: bool | None = None,
@@ -171,7 +171,7 @@ def sync_after_close(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m tdx_ddb.scheduler",
-        description="每日收盘后自动同步代码表、stock/index/etf 日线/1分钟/5分钟增量 K 线及 save_xdxr 除权除息",
+        description="每日收盘后自动同步代码表、stock/index/etf 日线/1分钟/5分钟/30分钟增量 K 线及 save_xdxr 除权除息",
     )
     parser.add_argument("--time", default="15:35:00", help="每日触发时间 HH:MM:SS (默认 15:35:00)")
     parser.add_argument(

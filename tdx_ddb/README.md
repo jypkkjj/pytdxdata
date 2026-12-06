@@ -103,6 +103,9 @@ python -m tdx_ddb -v bars --types index other --periods min_5 --mode all
 python -m tdx_ddb -v bars --types etf --periods min_5 --mode all
 python -m tdx_ddb -v bars --types stock --periods min_5 --mode all
 
+# 全量30分钟线
+python -m tdx_ddb -v bars --types index etf stock --periods min_30 --mode all
+
 # 下载保存 A 股（股票+ETF）除权除息历史
 python -m tdx_ddb -v xdxr --types stock etf
 
@@ -118,14 +121,64 @@ python -m tdx_ddb -v xdxr --types stock etf
 python -m tdx_ddb --no-progress bars --types stock --periods day
 
 # 启动每日收盘后自动增量调度器（默认启动先跑一次，之后工作日 15:35:00 依次执行：
-# save_universe(sh/sz) -> save_history_bar(stock/index/etf, day/min_1/min_5) -> save_xdxr(stock/etf)）
+# save_universe(sh/sz) -> save_history_bar(stock/index/etf, day/min_1/min_5/min_30) -> save_xdxr(stock/etf)）
 python -m tdx_ddb.scheduler
 # 仅等待定时触发，或按需自定义时间 / 仅单次执行（适合系统 cron）
-python -m tdx_ddb.scheduler --no-run-on-start --time 15:35:00 --days 1 2 3 4 5
+python -m tdx_ddb.scheduler --no-run-on-start --time 15:45:00 --days 1 2 3 4 5
 python -m tdx_ddb.scheduler --once
 # 如需跳过除权除息，可加 --skip-xdxr
 python -m tdx_ddb.scheduler --skip-xdxr
 ```
+
+### 3.1 `880823` 与自定义 `other` 列表说明
+
+- **沪市 `88` 板块指数（如 `880823` 微盘股）已包含在 `index` 中**：
+  通达信沪市代码表包含 `88xxxx` 板块指数，`classify_universe()` 按 `SH_INDEX_PREFIXES = ("000", "88", "999")` 会将 **`sh880823`** 归入 `index`。因此 `python -m tdx_ddb.scheduler`（默认 `data_types=("stock", "index", "etf")`）会每天自动增量同步 `sh880823` 的 `day` / `min_1` / `min_5` / `min_30`。
+  - **查询口径提示**：库内由 `index` 同步的标的代码为 **`sh880823`**，用 `get_bars("sh880823", ...)` 或 SQL 查询时请带 `sh` 前缀；裸 6 位 `"880823"` 会被 `parse_symbol` 保留为 `"880823"`（仅在通过 `other` 单独下载过裸代码时才有数据）。
+- **单次 CLI（`python -m tdx_ddb`）支持 `--other` 参数**：
+  `bars` 和 `xdxr` 子命令可直接用 `--types` 与 `--other` 指定自定义代码列表（不传 `--other` 时默认为 `["880823"]`）：
+  ```bash
+  # 增量下载 stock/index/etf/other（多个自定义代码以空格分隔）
+  python -m tdx_ddb bars --types stock index etf other --other sh880823 bj920992 hk00700 --periods day min_1 min_5 min_30
+  ```
+- **调度器（`python -m tdx_ddb.scheduler`）自定义 `other` 需在代码中配置**：
+  `tdx_ddb.scheduler` 命令行暂不提供 `--types` / `--other` 参数；如需把沪深代码表之外的自定义 `other` 列表纳入每日收盘后定时同步，请在 Python 脚本中组合 `Scheduler`（或用系统 `cron` 定时调用上面的 `python -m tdx_ddb bars`）：
+  ```python
+  import time
+  from tdx_ddb import DdbConfig, Scheduler, create_tables, save_history_bar, save_universe, save_xdxr
+
+  cfg = DdbConfig.from_env()
+
+  def daily_job():
+      create_tables(cfg)
+      save_universe(["sh", "sz"], config=cfg)
+      save_history_bar(
+          data_types=["stock", "index", "etf", "other"],
+          periods=["day", "min_1", "min_5", "min_30"],
+          mode="incremental",
+          other_codes=["bj920992", "hk00700"],
+          config=cfg,
+      )
+      save_xdxr(["stock", "etf"], config=cfg)
+
+  go = Scheduler()
+  go.addJob(daily_job, {1, 2, 3, 4, 5}, "15:45:00")
+  go.start()
+  while True:
+      time.sleep(60)
+  ```
+
+### 3.2 通达信分钟线历史深度限制与增量积累
+
+通达信在线行情服务器对分钟级 K 线有滚动历史深度上限（并非 `tdx_ddb` 截断，`FULL_MAX_BARS[MIN_1]` 已配置为 `200,000` 条）：
+
+- **服务器单周期滚动保留窗口（约 `22,000 ~ 24,000` 根，不同服务器节点略差几天）**：
+  - **`min_1`（每天 240 根）**：仅保留最近约 **93 ~ 98 个交易日**（约 4.5 ~ 5 个月，如当前只能回溯至 `2026-07-14` ~ `2026-07-21` 附近）。
+  - **`min_5`（每天 48 根）**：约 **496 个交易日**（约 2 年）。
+  - **`day` 及更长周期**：可一直回溯至标的上市日或指数基日（例如 `sh880823` 日线可回溯至 `2005-06-07`）。
+- **为什么建议尽早建库并用 `scheduler` 持续增量**：
+  DolphinDB 的 `dfs://tdx_min` 采用 TSDB 追加存储（`keepDuplicates=LAST`），每日增量同步只会把最新交易日追加进去而**不会删除已有历史**；长期坚持每日同步后，本地库中保存的 `min_1` / `min_5` 历史跨度会持续累积并突破通达信服务器的滚动窗口上限。
+- **如需更早的 1 分钟历史**：需从通达信客户端本地盘后数据（`.lc1`）或第三方历史分钟数据源导入 `dfs://tdx_min` 的 `min_1` 表。
 
 ---
 
@@ -155,7 +208,7 @@ docker compose exec pytdxdata python -m tdx_ddb -v xdxr --types stock etf
 # 后台或重定向日志时可禁用进度条
 docker compose exec -T pytdxdata python -m tdx_ddb --no-progress bars --types stock --periods day
 
-# 容器内后台常驻每日收盘后自动增量调度（含 save_universe + 增量 day/min_1/min_5 + save_xdxr）
+# 容器内后台常驻每日收盘后自动增量调度（含 save_universe + 增量 day/min_1/min_5/min_30 + save_xdxr）
 docker compose exec -d pytdxdata python -m tdx_ddb.scheduler --no-run-on-start --time 15:35:00
 # 或在宿主机用 cron 触发容器单次同步
 docker compose exec -T pytdxdata python -m tdx_ddb.scheduler --once
