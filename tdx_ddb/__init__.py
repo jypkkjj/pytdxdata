@@ -49,6 +49,7 @@ __all__ = [
     "XDXR_COLUMNS",
     "BarSyncStats",
     "DdbConfig",
+    "Scheduler",
     "UniverseSyncResult",
     "XdxrSyncStats",
     "apply_xdxr_adjust",
@@ -71,4 +72,14 @@ __all__ = [
     "save_history_bar",
     "save_universe",
     "save_xdxr",
+    "sync_after_close",
 ]
+
+
+def __getattr__(name: str) -> object:
+    """延迟导出调度器符号，避免 ``python -m tdx_ddb.scheduler`` 触发 runpy 重复导入警告。"""
+    if name in ("Scheduler", "sync_after_close"):
+        from . import scheduler
+
+        return getattr(scheduler, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -26,6 +26,7 @@ from tdx_ddb import (
     UNIVERSE_COLUMNS,
     XDXR_COLUMNS,
     DdbConfig,
+    Scheduler,
     apply_xdxr_adjust,
     classify_universe,
     create_tables,
@@ -37,6 +38,7 @@ from tdx_ddb import (
     save_history_bar,
     save_universe,
     save_xdxr,
+    sync_after_close,
 )
 from tdx_ddb.__main__ import _build_parser
 from tdx_ddb._progress import ProgressBar
@@ -940,3 +942,69 @@ def test_apply_xdxr_adjust_ratio_mode_positive_and_return_preserving():
     assert list(hfq["close"]) == pytest.approx([10.0, 10.0, 10.0, 10.5])
     assert (qfq["close"] > 0).all()
     assert (hfq["close"] > 0).all()
+
+
+def test_scheduler_midnight_dedup_and_exception_isolation():
+    """验证 Scheduler 同日不重复触发、跨午夜不漏触发且单个任务报错不影响后续运行。"""
+    clock = iter(
+        [
+            _dt("2026-12-04 15:34:59"),  # 周五：首轮建立 _preTime
+            _dt("2026-12-04 15:35:01"),  # 跨越 15:35:00 -> 触发一次
+            _dt("2026-12-04 15:35:01"),  # 同日同刻不重复触发
+            _dt("2026-12-04 23:59:59"),  # 接近午夜
+            _dt("2026-12-05 00:00:01"),  # 周六 00:00:01 -> 跨午夜触发 00:00:00 任务
+        ]
+    )
+    calls: list[str] = []
+
+    def boom() -> None:
+        calls.append("boom")
+        raise RuntimeError("mock network error")
+
+    sched = Scheduler(now_fn=lambda: next(clock))
+    sched.addJob(boom, {5}, "15:35:00")
+    sched.addJob(lambda: calls.append("ok"), {5}, "15:35:00")
+    sched.addJob(lambda: calls.append("midnight"), {6}, "00:00:00")
+
+    for _ in range(5):
+        sched.step()
+
+    assert calls == ["boom", "ok", "midnight"]
+
+
+def test_sync_after_close_orchestrates_universe_bars_and_xdxr(monkeypatch: pytest.MonkeyPatch):
+    """验证 sync_after_close 依次触发 create_tables、save_universe、save_history_bar 与 save_xdxr。"""
+    from types import SimpleNamespace
+
+    called: list[tuple[str, Any]] = []
+    cfg = DdbConfig()
+
+    monkeypatch.setattr("tdx_ddb.scheduler.create_tables", lambda c: called.append(("tables", c)))
+    monkeypatch.setattr(
+        "tdx_ddb.scheduler.save_universe",
+        lambda mkts, config, show_progress: called.append(("universe", list(mkts)))
+        or SimpleNamespace(rows=10, elapsed_seconds=0.1),
+    )
+    monkeypatch.setattr(
+        "tdx_ddb.scheduler.save_history_bar",
+        lambda **kw: called.append(("bars", (kw["data_types"], kw["periods"], kw["mode"]))) or {},
+    )
+    monkeypatch.setattr(
+        "tdx_ddb.scheduler.save_xdxr",
+        lambda types, config, show_progress: called.append(("xdxr", list(types)))
+        or SimpleNamespace(
+            succeeded_symbols=5,
+            target_symbols=5,
+            rows_written=20,
+            failed_symbols={},
+            elapsed_seconds=0.2,
+        ),
+    )
+
+    sync_after_close(cfg, show_progress=False)
+    assert called == [
+        ("tables", cfg),
+        ("universe", ["sh", "sz"]),
+        ("bars", (["stock", "index", "etf"], ["day", "min_1", "min_5"], "incremental")),
+        ("xdxr", ["stock", "etf"]),
+    ]

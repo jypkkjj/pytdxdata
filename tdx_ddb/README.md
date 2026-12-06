@@ -105,6 +105,11 @@ python -m tdx_ddb -v xdxr --types stock etf
 
 # 非交互日志重定向场景可关闭进度条
 python -m tdx_ddb --no-progress bars --types stock --periods day
+
+# 启动每日收盘后自动增量调度器（默认工作日 15:35:00 同步 stock/index/etf 的 day/min_1/min_5 + xdxr）
+python -m tdx_ddb.scheduler
+# 或仅等待定时触发（启动时不立即执行一次）
+python -m tdx_ddb.scheduler --no-run-on-start --time 15:35:00
 ```
 
 ---
@@ -134,6 +139,9 @@ docker compose exec pytdxdata python -m tdx_ddb -v xdxr --types stock etf
 
 # 后台或重定向日志时可禁用进度条
 docker compose exec -T pytdxdata python -m tdx_ddb --no-progress bars --types stock --periods day
+
+# 容器内后台常驻每日收盘后自动增量调度（stock/index/etf 的 day/min_1/min_5）
+docker compose exec -d pytdxdata python -m tdx_ddb.scheduler --no-run-on-start --time 15:35:00
 ```
 
 ### 4.2 在容器内 JupyterLab 中使用

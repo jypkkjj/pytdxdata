@@ -1,0 +1,255 @@
+"""每日收盘后增量下载任务调度器：同步代码表、stock/index/etf 的日线/1分钟/5分钟 K 线与 xdxr。"""
+from __future__ import annotations
+
+import argparse
+import logging
+import signal
+import sys
+import threading
+import time
+import warnings
+from collections import namedtuple
+from collections.abc import Callable, Sequence
+from datetime import date, datetime
+from pathlib import Path
+
+# 确保直接以 `python tdx_ddb/scheduler.py` 启动时也能导入项目根目录的 tdx_ddb
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from tdx_ddb.config import DdbConfig
+from tdx_ddb.history_bar import BarSyncStats, save_history_bar
+from tdx_ddb.schema import create_tables
+from tdx_ddb.universe import save_universe
+from tdx_ddb.xdxr import save_xdxr
+
+log = logging.getLogger("tdx_ddb.scheduler")
+
+
+class Scheduler:
+    """每日定时任务调度器。
+
+    保留 ``addJob(job, dayOfWeek, timeOfDay)`` / ``start()`` / ``shutdown()`` 接口，
+    同时支持跨午夜时间窗口、同日防重入与单次执行异常隔离。
+    """
+
+    Job = namedtuple("Job", "job dayOfWeek timeOfDay")
+    precision = 2.0  # 轮询间隔（秒）
+
+    def __init__(
+        self,
+        *,
+        now_fn: Callable[[], datetime] = datetime.now,
+    ) -> None:
+        self._jobs: list[Scheduler.Job] = []
+        self._active = False
+        self._hand: threading.Thread | None = None
+        self._preTime: str | None = None
+        self._ran_today: set[tuple[date, int]] = set()
+        self._now_fn = now_fn
+
+    def addJob(
+        self,
+        job: Callable[[], object],
+        dayOfWeek: set[int],
+        timeOfDay: str,
+    ) -> None:
+        """注册定时任务。
+
+        参数:
+            job: 无参回调处理函数。
+            dayOfWeek: 星期集合，如 ``{1, 2, 3, 4, 5}``（周一=1 .. 周日=7）。
+            timeOfDay: 触发时间 ``HH:MM:SS``，如 ``'15:35:00'``。
+        """
+        self._jobs.append(self.Job(job, set(dayOfWeek), str(timeOfDay)))
+
+    def step(self) -> None:
+        """执行单次轮询检查（便于单元测试直接推进状态）。"""
+        now = self._now_fn()
+        today = now.date()
+        day_of_week = now.weekday() + 1
+        cur_time = now.strftime("%H:%M:%S")
+
+        if self._preTime is not None:
+            # 跨过午夜 00:00 时保留当日标记、重置对比起点，防止跨天漏触发
+            if cur_time < self._preTime:
+                self._ran_today = {k for k in self._ran_today if k[0] == today}
+                pre = "00:00:00"
+            else:
+                pre = self._preTime
+
+            for idx, item in enumerate(self._jobs):
+                key = (today, idx)
+                if (
+                    day_of_week in item.dayOfWeek
+                    and key not in self._ran_today
+                    and pre <= item.timeOfDay <= cur_time
+                ):
+                    self._ran_today.add(key)
+                    try:
+                        item.job()
+                    except Exception:
+                        job_name = getattr(item.job, "__name__", repr(item.job))
+                        log.exception("调度任务 %s 执行失败", job_name)
+
+        self._preTime = cur_time
+
+    def _run(self) -> None:
+        while self._active:
+            self.step()
+            time.sleep(self.precision)
+
+    def start(self) -> None:
+        """启动后台调度线程。"""
+        if self._active:
+            return
+        self._active = True
+        self._hand = threading.Thread(target=self._run, name="tdx-scheduler")
+        self._hand.start()
+
+    def shutdown(self) -> None:
+        """停止后台调度线程并等待退出。"""
+        self._active = False
+        if self._hand is not None:
+            self._hand.join()
+        self._hand = None
+        self._preTime = None
+
+
+def sync_after_close(
+    config: DdbConfig | None = None,
+    *,
+    data_types: Sequence[str] = ("stock", "index", "etf"),
+    periods: Sequence[str] = ("day", "min_1", "min_5"),
+    include_xdxr: bool = True,
+    show_progress: bool | None = None,
+) -> dict[str, BarSyncStats]:
+    """执行一次收盘后增量同步：代码表 + K 线（增量）+ 可选除权除息。"""
+    cfg = config or DdbConfig.from_env()
+    prog = sys.stderr.isatty() if show_progress is None else bool(show_progress)
+
+    log.info("开始收盘后增量同步 (DolphinDB=%s:%s)...", cfg.host, cfg.port)
+    create_tables(cfg)
+
+    uni_res = save_universe(["sh", "sz"], config=cfg, show_progress=prog)
+    log.info("代码表同步完成: %d 条 (耗时 %.2fs)", uni_res.rows, uni_res.elapsed_seconds)
+
+    stats = save_history_bar(
+        data_types=list(data_types),
+        periods=list(periods),
+        mode="incremental",
+        config=cfg,
+        show_progress=prog,
+    )
+    for period_name, st in stats.items():
+        log.info(
+            "[%s] 写入 %d 行 (增量=%d, 新标的=%d, 失败=%d, 耗时=%.2fs)",
+            period_name,
+            st.rows_written,
+            st.incremental_symbols,
+            st.full_symbols,
+            len(st.failed_symbols),
+            st.elapsed_seconds,
+        )
+
+    if include_xdxr:
+        xd_st = save_xdxr(["stock", "etf"], config=cfg, show_progress=prog)
+        log.info(
+            "[xdxr] 成功 %d/%d 只, 写入 %d 行, 失败 %d 只 (耗时 %.2fs)",
+            xd_st.succeeded_symbols,
+            xd_st.target_symbols,
+            xd_st.rows_written,
+            len(xd_st.failed_symbols),
+            xd_st.elapsed_seconds,
+        )
+
+    return stats
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m tdx_ddb.scheduler",
+        description="每日收盘后自动增量同步 stock/index/etf 日线、1分钟、5分钟 K 线",
+    )
+    parser.add_argument("--time", default="15:35:00", help="每日触发时间 HH:MM:SS (默认 15:35:00)")
+    parser.add_argument(
+        "--days",
+        type=int,
+        nargs="+",
+        default=[1, 2, 3, 4, 5],
+        help="执行星期集合 1..7 (默认 1 2 3 4 5)",
+    )
+    parser.add_argument(
+        "--no-run-on-start",
+        action="store_true",
+        help="启动时不立即跑一次，仅等待定时触发",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="仅立即执行一次同步后退出（适用于系统 cron）",
+    )
+    parser.add_argument("--skip-xdxr", action="store_true", help="跳过除权除息 xdxr 同步")
+    parser.add_argument("--host", default=None, help="DolphinDB host")
+    parser.add_argument("--port", type=int, default=None, help="DolphinDB port")
+    parser.add_argument("--user", default=None, help="DolphinDB user")
+    parser.add_argument("--password", default=None, help="DolphinDB password")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    warnings.filterwarnings("ignore")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    args = _build_parser().parse_args(argv)
+
+    cfg = DdbConfig.from_env()
+    if args.host is not None:
+        cfg.host = args.host
+    if args.port is not None:
+        cfg.port = args.port
+    if args.user is not None:
+        cfg.user = args.user
+    if args.password is not None:
+        cfg.password = args.password
+
+    include_xdxr = not args.skip_xdxr
+    if args.once:
+        sync_after_close(cfg, include_xdxr=include_xdxr)
+        return 0
+
+    if not args.no_run_on_start:
+        sync_after_close(cfg, include_xdxr=include_xdxr)
+
+    go = Scheduler()
+    go.addJob(
+        lambda: sync_after_close(cfg, include_xdxr=include_xdxr),
+        set(args.days),
+        args.time,
+    )
+    go.start()
+    log.info("调度器已启动: days=%s, time=%s", sorted(set(args.days)), args.time)
+
+    stopping = False
+
+    def _stop(_signum: int, _frame: object = None) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    try:
+        while not stopping:
+            time.sleep(1.0)
+    finally:
+        log.info("收到退出信号，正在关闭调度器...")
+        go.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
