@@ -7,6 +7,7 @@
 3. **K 线全量 / 增量同步 (`save_history_bar`)**
 4. **除权除息与股本变动同步 (`save_xdxr` / `load_xdxr`)**
 5. **本地库表前/后复权读取 (`get_bars` / `apply_xdxr_adjust`)**
+6. **每日收盘后自动增量调度 (`scheduler.py` / `Scheduler` / `sync_after_close`)**
 
 ---
 
@@ -92,6 +93,11 @@ python -m tdx_ddb -v universe --markets sh
 # 增量下载指数和自定义代码的日线、1 分钟线（默认显示进度条与总耗时）
 python -m tdx_ddb -v bars --types index other --periods day min_1
 
+# 全量1 分钟线
+python -m tdx_ddb -v bars --types index other --periods min_1 --mode all
+python -m tdx_ddb -v bars --types etf --periods min_1 --mode all
+python -m tdx_ddb -v bars --types stock --periods min_1 --mode all
+
 # 下载保存 A 股（股票+ETF）除权除息历史
 python -m tdx_ddb -v xdxr --types stock etf
 
@@ -106,10 +112,14 @@ python -m tdx_ddb -v xdxr --types stock etf
 # 非交互日志重定向场景可关闭进度条
 python -m tdx_ddb --no-progress bars --types stock --periods day
 
-# 启动每日收盘后自动增量调度器（默认工作日 15:35:00 同步 stock/index/etf 的 day/min_1/min_5 + xdxr）
+# 启动每日收盘后自动增量调度器（默认启动先跑一次，之后工作日 15:35:00 依次执行：
+# save_universe(sh/sz) -> save_history_bar(stock/index/etf, day/min_1/min_5) -> save_xdxr(stock/etf)）
 python -m tdx_ddb.scheduler
-# 或仅等待定时触发（启动时不立即执行一次）
-python -m tdx_ddb.scheduler --no-run-on-start --time 15:35:00
+# 仅等待定时触发，或按需自定义时间 / 仅单次执行（适合系统 cron）
+python -m tdx_ddb.scheduler --no-run-on-start --time 15:35:00 --days 1 2 3 4 5
+python -m tdx_ddb.scheduler --once
+# 如需跳过除权除息，可加 --skip-xdxr
+python -m tdx_ddb.scheduler --skip-xdxr
 ```
 
 ---
@@ -140,8 +150,10 @@ docker compose exec pytdxdata python -m tdx_ddb -v xdxr --types stock etf
 # 后台或重定向日志时可禁用进度条
 docker compose exec -T pytdxdata python -m tdx_ddb --no-progress bars --types stock --periods day
 
-# 容器内后台常驻每日收盘后自动增量调度（stock/index/etf 的 day/min_1/min_5）
+# 容器内后台常驻每日收盘后自动增量调度（含 save_universe + 增量 day/min_1/min_5 + save_xdxr）
 docker compose exec -d pytdxdata python -m tdx_ddb.scheduler --no-run-on-start --time 15:35:00
+# 或在宿主机用 cron 触发容器单次同步
+docker compose exec -T pytdxdata python -m tdx_ddb.scheduler --once
 ```
 
 ### 4.2 在容器内 JupyterLab 中使用

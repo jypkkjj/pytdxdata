@@ -123,9 +123,10 @@ def sync_after_close(
     data_types: Sequence[str] = ("stock", "index", "etf"),
     periods: Sequence[str] = ("day", "min_1", "min_5"),
     include_xdxr: bool = True,
+    xdxr_types: Sequence[str] = ("stock", "etf"),
     show_progress: bool | None = None,
 ) -> dict[str, BarSyncStats]:
-    """执行一次收盘后增量同步：代码表 + K 线（增量）+ 可选除权除息。"""
+    """执行一次收盘后增量同步：代码表 + K 线（增量）+ 除权除息（save_xdxr）。"""
     cfg = config or DdbConfig.from_env()
     prog = sys.stderr.isatty() if show_progress is None else bool(show_progress)
 
@@ -154,7 +155,7 @@ def sync_after_close(
         )
 
     if include_xdxr:
-        xd_st = save_xdxr(["stock", "etf"], config=cfg, show_progress=prog)
+        xd_st = save_xdxr(list(xdxr_types), config=cfg, show_progress=prog)
         log.info(
             "[xdxr] 成功 %d/%d 只, 写入 %d 行, 失败 %d 只 (耗时 %.2fs)",
             xd_st.succeeded_symbols,
@@ -170,7 +171,7 @@ def sync_after_close(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m tdx_ddb.scheduler",
-        description="每日收盘后自动增量同步 stock/index/etf 日线、1分钟、5分钟 K 线",
+        description="每日收盘后自动同步代码表、stock/index/etf 日线/1分钟/5分钟增量 K 线及 save_xdxr 除权除息",
     )
     parser.add_argument("--time", default="15:35:00", help="每日触发时间 HH:MM:SS (默认 15:35:00)")
     parser.add_argument(
