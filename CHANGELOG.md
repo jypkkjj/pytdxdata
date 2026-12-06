@@ -13,6 +13,7 @@
   - **除权除息 / 股本变动同步**（`tdx_ddb/xdxr.py`）：采用统一 16 字段 `xdxr` 宽表覆盖 1~14 类非等长事件并保留同日多类别记录；提供 `save_xdxr` / `async_save_xdxr` / `load_xdxr`。
   - **本地前/后复权读取**（`tdx_ddb/query.py`）：新增与 `TdxData.get_bars` 口径一致的 `get_bars` 与 `apply_xdxr_adjust`，基于 DolphinDB 不复权数据与 `xdxr` 表实时计算前复权（`qfq`）与后复权（`hfq`），支持通达信精确递推（`fq_mode="tdx"`）与等比复权因子（`fq_mode="ratio"`）两种模式；覆盖 `category=1` 分红送配与 `category=11` 扩缩股（忽略 `category=12` 非流通股缩股），后复权锚定日线首日，支持分钟线、日期范围及 `start`/`count` 尾部窗口下推。
   - **CLI 命令行入口**（`tdx_ddb/__main__.py`）：提供 `python -m tdx_ddb {init,universe,bars,xdxr}`，支持 `-v`、`--no-progress` 及 `--host`/`--port`/`--user`/`--password`。
+  - **每日收盘后自动增量调度**（`tdx_ddb/scheduler.py`）：新增 `Scheduler`（支持跨午夜窗口、同日防重入与异常隔离）与 `sync_after_close`（依次执行 `save_universe` -> `save_history_bar` 增量 `stock`/`index`/`etf` 日线/1分钟/5分钟 -> `save_xdxr`），提供 `python -m tdx_ddb.scheduler`（支持 `--time`、`--days`、`--no-run-on-start`、`--once`、`--skip-xdxr` 及 `SIGINT`/`SIGTERM` 优雅退出），并在 `tdx_ddb/__init__.py` 延迟导出。
 - **A 股清单完整名称补全**（`src/pytdxdata/api.py`）：`TdxData.get_universe(..., full_names=True)` 默认通过 MAC 0x122B 流水线补全标准清单协议 8 字节 GBK 截断名称并缓存 1 天（可传 `full_names=False` 跳过）。
 - **服务化示例与 Docker 多服务部署**：
   - 新增 FastAPI HTTP 服务（`examples/fastapi_server.py`）与轻量 TCP RPC 服务/客户端（`examples/rpc_server.py`、`examples/rpc_client.py`）及配套使用文档。
@@ -24,11 +25,12 @@
 - **A 股指数前缀判定补全**（`src/pytdxdata/symbols.py`）：`is_cn_index()` 补齐沪市 `999` 与深市 `395` 前缀，避免相关指数被误判为普通股票。
 - **K 线占位日期越界与标准通道偏移上限**（`src/pytdxdata/api.py`）：新增 `_bar_dt()` 与 `_filter_bars_by_range()` 跳过 `year < 1900`（如板块指数 `year=0`）占位记录避免 `ValueError: year 0 is out of range`；`_bar_total()` 对标准通道探测偏移限制 uint16 上限 `65,535`。
 - **跨平台容器原生扩展回退加载**（`src/pytdxdata/_native.py`）：当 `pytdxdata._core` 因宿主机平台 `.so` 不兼容而导入失败时，支持从环境变量 `PYTDXDATA_NATIVE_SO` 加载指定路径的原生扩展模块。
+- **兼容旧版 `docker-compose` v1**（`docker-compose.yml`）：顶部补充 `version: "3.7"`，修复旧版 `docker-compose` 解析 `services:` 与 `${VAR:-default}` 时报 `Invalid interpolation format` 的问题。
 
 ### 测试与文档
 
-- 新增 `tests/test_tdx_ddb.py`、`tests/test_kline_date.py`、`tests/test_failover.py`、`tests/test_fastapi_server.py`、`tests/test_rpc.py` 并扩充 `tests/test_universe.py`。
-- 新增 `tdx_ddb/README.md` 与 `docker/README.md`，说明表结构、CLI、本地复权读取与 Docker/JupyterLab 使用方式。
+- 新增 `tests/test_tdx_ddb.py`、`tests/test_kline_date.py`、`tests/test_failover.py`、`tests/test_fastapi_server.py`、`tests/test_rpc.py` 并扩充 `tests/test_universe.py`（覆盖 `get_bars`/`apply_xdxr_adjust` 与 `Scheduler`/`sync_after_close`）。
+- 新增 `tdx_ddb/README.md` 与 `docker/README.md`，说明表结构、CLI、本地复权读取、每日定时调度与 Docker/JupyterLab 使用方式。
 
 ## [1.0.0] - 2026-11-27
 
