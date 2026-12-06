@@ -87,5 +87,83 @@ async def test_ex_all_fetched_once_in_get_universe():
         return []
 
     td._ex_all = fake_ex_all
-    await td.get_universe("all")
+    await td.get_universe("all", full_names=False)
     assert calls["n"] == 1, f"_ex_all 被调用 {calls['n']} 次（应为 1）"
+
+
+@pytest.mark.asyncio
+async def test_universe_cn_strips_truncated_gbk_replacement_char():
+    """0x0450 协议 name 为 8B 定长 GBK，截断半个汉字产生的末尾 U+FFFD 应被清理。"""
+    from pytdxdata.api import TdxData
+    from pytdxdata.models import SecurityInfo
+
+    td = TdxData()
+    truncated = b"\xc8\xed\xbc\xfeETF\xb8".decode("gbk", errors="replace")
+    assert truncated == "软件ETF\ufffd"
+
+    async def fake_paginated(*args, **kwargs):
+        return [
+            SecurityInfo(
+                market=0,
+                code="159585",
+                name=truncated,
+                volunit=100,
+                decimal_point=3,
+                pre_close=0.0,
+            )
+        ]
+
+    td._security_count = mock.AsyncMock(return_value=1)
+    td._fetch_paginated_list = fake_paginated
+    rows = await td.get_universe("sz", full_names=False)
+    assert len(rows) == 1
+    assert rows[0].name == "软件ETF"
+    assert rows[0].symbol == "sz159585"
+
+
+@pytest.mark.asyncio
+async def test_universe_cn_full_names_enriches_truncated_names():
+    """full_names=True 时通过 MAC 0x122B 批量补全 8 字节截断名称。"""
+    from pytdxdata.api import TdxData
+    from pytdxdata.models import MemberQuote, SecurityInfo
+
+    td = TdxData()
+
+    async def fake_paginated(*args, **kwargs):
+        return [
+            SecurityInfo(
+                market=0,
+                code="159585",
+                name="软件ETF\ufffd",
+                volunit=100,
+                decimal_point=3,
+                pre_close=0.0,
+            ),
+            SecurityInfo(
+                market=0,
+                code="000001",
+                name="平安银行",
+                volunit=100,
+                decimal_point=2,
+                pre_close=10.0,
+            ),
+        ]
+
+    class _FakePoolConn:
+        async def execute_pipeline(self, cmds):
+            return [
+                [
+                    MemberQuote(market=0, code="159585", name="软件ETF富国"),
+                    MemberQuote(market=0, code="000001", name="平安银行"),
+                ]
+                for _ in cmds
+            ]
+
+    td._security_count = mock.AsyncMock(return_value=2)
+    td._fetch_paginated_list = fake_paginated
+    td._mac_pool.warm = mock.AsyncMock()
+    td._mac_pool.acquire = mock.AsyncMock(return_value=_FakePoolConn())
+    td._mac_pool.release = mock.AsyncMock()
+
+    rows = await td.get_universe("sz")
+    assert [r.name for r in rows] == ["软件ETF富国", "平安银行"]

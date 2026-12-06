@@ -8,15 +8,32 @@
 """
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
+import sys
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
 
-try:  # pragma: no cover - 取决于安装形态
-    from . import _core as _rust
-except ImportError:  # pragma: no cover
-    _rust = None  # type: ignore[assignment]
+
+def _load_native_module() -> Any:
+    try:  # pragma: no cover - 取决于安装形态
+        from . import _core
+        return _core
+    except ImportError:  # pragma: no cover - 宿主机源码挂载进跨平台容器时走独立路径加载
+        alt = os.getenv("PYTDXDATA_NATIVE_SO")
+        if alt and Path(alt).is_file():
+            spec = importlib.util.spec_from_file_location("pytdxdata._core", alt)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                sys.modules["pytdxdata._core"] = mod
+                return mod
+        return None
+
+
+_rust = _load_native_module()
 
 HAS_NATIVE = _rust is not None
 

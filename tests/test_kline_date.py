@@ -11,6 +11,7 @@ import pytest
 
 from pytdxdata import TdxData
 from pytdxdata.models import KlinePeriod, SecurityBar
+from pytdxdata.protocol.commands import GetSecurityBarsCmd
 
 NEWEST = datetime.datetime(2026, 10, 28, 15, 0)  # noqa: DTZ001 — 全项目用裸北京时间
 TOTAL_BARS = 5_000
@@ -166,3 +167,70 @@ async def test_backtrack_matches_plain_count_result():
     expect = [b for b in whole if b.datetime >= start]
     assert [(b.datetime, b.close) for b in by_date] == \
            [(b.datetime, b.close) for b in expect]
+
+
+class _ZeroYearSentinelConn(_FakeConn):
+    """在列表或 offset=1 单条探测中夹带 year=0 占位记录的替身。"""
+
+    async def execute(self, cmd):
+        rows = await super().execute(cmd)
+        if not rows:
+            return rows
+        sentinel = SecurityBar(
+            market=1, code=cmd.code.decode("utf-8"),
+            open=0.0, high=0.0, low=0.0, close=0.0, vol=0.0, amount=0.0,
+            year=0, month=0, day=0, hour=15, minute=0,
+        )
+        if cmd.count == 1:
+            return [sentinel] if cmd.start == 1 else rows
+        return [sentinel, *rows]
+
+
+@pytest.mark.asyncio
+async def test_dated_queries_ignore_zero_year_sentinel_bars():
+    """单只与多标的批量日期查询在遇到 year=0 占位记录时都不得抛出 ValueError。"""
+    # 1) 历史中段二分路径
+    start = NEWEST - datetime.timedelta(days=5)
+    single, _ = await _fetch(_ZeroYearSentinelConn, start_date=start, end_date=NEWEST)
+    assert len(single) == 6
+
+    # 2) 贴近当前时间：倒推 + 20 标的批量路径
+    recent_end = datetime.datetime.now().replace(hour=15, minute=0, second=0, microsecond=0)  # noqa: DTZ005
+    recent_start = recent_end - datetime.timedelta(days=5)
+
+    class _RecentZeroConn(_ZeroYearSentinelConn):
+        async def execute(self, cmd):
+            type(self).calls += 1
+            if not isinstance(cmd, GetSecurityBarsCmd):
+                return []
+            rows = [
+                _bar(recent_end - datetime.timedelta(days=off), 10.0)
+                for off in range(cmd.start, min(cmd.start + cmd.count, 30))
+            ]
+            if not rows:
+                return rows
+            sentinel = SecurityBar(
+                market=1, code=cmd.code.decode("utf-8"),
+                open=0.0, high=0.0, low=0.0, close=0.0, vol=0.0, amount=0.0,
+                year=0, month=0, day=0, hour=15, minute=0,
+            )
+            if cmd.count == 1:
+                return [sentinel] if cmd.start == 1 else rows
+            return [sentinel, *rows]
+
+    p1, p2, p3 = _patched(_RecentZeroConn)
+    with p1, p2, p3:
+        td = TdxData(cache_dir=None, pool_min=1, pool_max=4)
+        await td.start()
+        try:
+            one_recent = await td.get_bars(
+                "sh600000", KlinePeriod.DAY, start_date=recent_start, end_date=recent_end,
+            )
+            assert len(one_recent) == 6
+            syms = [f"sh880{i:03d}" for i in range(20)]
+            bulk = await td.get_bars(
+                syms, KlinePeriod.DAY, start_date=recent_start, end_date=recent_end,
+            )
+            assert len(bulk) == 20 * 6
+        finally:
+            await td.close()

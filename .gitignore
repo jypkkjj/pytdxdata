@@ -41,3 +41,8 @@ rust/target/
 
 # 运行日志（核对/回归脚本可复现，日志本身不入库）
 *.log
+
+# macOS / Jupyter / 本地 TDX 缓存（不入库）
+.DS_Store
+.ipynb_checkpoints/
+tdx_cache/

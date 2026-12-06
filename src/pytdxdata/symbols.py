@@ -228,15 +228,15 @@ def parse_market(text: str | None) -> int | None:
 
 
 def is_cn_index(market: int, code: str) -> bool:
-    """A股指数代码判定：88开头板块指数 / 沪市000 / 深市399。
+    """A股指数代码判定：88开头板块指数 / 沪市000·999 / 深市395·399。
 
     深市股票 000001 不是指数，必须带市场判断。
     """
     code = str(code)
     return (
         code.startswith("88")
-        or (code.startswith("000") and int(market) == int(Market.SH))
-        or (code.startswith("399") and int(market) == int(Market.SZ))
+        or (code.startswith(("000", "999")) and int(market) == int(Market.SH))
+        or (code.startswith(("395", "399")) and int(market) == int(Market.SZ))
     )
 
 

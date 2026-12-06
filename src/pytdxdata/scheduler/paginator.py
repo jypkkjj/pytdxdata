@@ -47,6 +47,22 @@ class _Slot:
         self.pc: PooledConnection | None = pc
 
 
+class _EofBound:
+    """记录短页/空页出现的最小偏移：仅跳过严格大于它的页，防止慢 worker 丢页。"""
+
+    __slots__ = ("start",)
+
+    def __init__(self) -> None:
+        self.start: int | None = None
+
+    def mark(self, pos: int) -> None:
+        if self.start is None or pos < self.start:
+            self.start = pos
+
+    def beyond(self, pos: int) -> bool:
+        return self.start is not None and pos > self.start
+
+
 class Paginator:
     """用至多 concurrency 个连接并行拉取分页数据。"""
 
@@ -79,7 +95,7 @@ class Paginator:
         # 归还时按槽归还（否则换掉的新连接会漏还，把池耗干）
         slots = [_Slot(pc) for pc in conns]
         try:
-            stop = asyncio.Event()
+            eof = _EofBound()
             out: list[PageResult] = []
             out_lock = asyncio.Lock()
             # 静态切片保证「每台连接都干活」（并发摊开），另备一个共享的
@@ -92,16 +108,18 @@ class Paginator:
             workers = [
                 asyncio.create_task(
                     self._worker(slots[wid], jobs[wid::k], leftover, q_lock,
-                                 cmd_factory, stop, out, out_lock, spec)
+                                 cmd_factory, eof, out, out_lock, spec)
                 )
                 for wid in range(k)
             ]
             await asyncio.gather(*workers)
+            # 清理已被短页截断的高偏移页，只补可能遗漏的低偏移页
+            leftover = deque(item for item in leftover if not eof.beyond(item[0]))
             # 收尾补页：所有 worker 都退出后 leftover 里可能还剩页（连接全坏时会
             # 发生）。再借一条**新连接**顺序把它们补完，最多两轮——否则 skip 的页
             # 就变成静默缺数据（strict=False 时最危险：不报错、只是少几页）。
             rounds = 0
-            while leftover and not stop.is_set() and rounds < 2:
+            while leftover and rounds < 2:
                 rounds += 1
                 try:
                     pc = await self.pool.acquire(timeout=5.0)
@@ -110,8 +128,11 @@ class Paginator:
                 slot = _Slot(pc)
                 progressed = False
                 try:
-                    while leftover and not stop.is_set():
+                    while leftover:
                         start, count = leftover[0]       # 成功后才出队，失败可重试
+                        if eof.beyond(start):
+                            leftover.popleft()
+                            continue
                         items, ok = await self._fetch_one(
                             slot, cmd_factory(start, count), count)
                         if not ok:
@@ -121,14 +142,15 @@ class Paginator:
                         async with out_lock:
                             out.append(PageResult(start=start, count=count, items=items))
                         if spec.stop_when_short and len(items) < count:
-                            stop.set()
+                            eof.mark(start)
                 finally:
                     if slot.pc is not None:
                         await self.pool.release(slot.pc)
                 if not progressed:
                     break
-            if leftover:
-                log.warning("分页调度：%d 页最终未取到（strict=False 留空）", len(leftover))
+            remaining = [item for item in leftover if not eof.beyond(item[0])]
+            if remaining:
+                log.warning("分页调度：%d 页最终未取到（strict=False 留空）", len(remaining))
         finally:
             for s in slots:
                 if s.pc is not None:
@@ -160,7 +182,7 @@ class Paginator:
         jobs: list[tuple[int, int]],
         leftover: "deque[tuple[int, int]]",
         q_lock: asyncio.Lock,
-        cmd_factory: Callable[[int, int], Any], stop: asyncio.Event,
+        cmd_factory: Callable[[int, int], Any], eof: _EofBound,
         out: list[PageResult], out_lock: asyncio.Lock, spec: PageSpec,
     ) -> None:
         i = 0
@@ -172,10 +194,14 @@ class Paginator:
                 else:
                     # 自己的份额做完了 → 看看有没有别人掉下的活
                     async with q_lock:
-                        if stop.is_set() or not leftover:
+                        while leftover and eof.beyond(leftover[0][0]):
+                            leftover.popleft()
+                        if not leftover:
                             return
                         start, count = leftover.popleft()
-                if slot.pc is None or stop.is_set():
+                if eof.beyond(start):
+                    continue
+                if slot.pc is None:
                     return
                 items, ok = await self._fetch_one(slot, cmd_factory(start, count), count)
                 if not ok:
@@ -183,10 +209,9 @@ class Paginator:
                 async with out_lock:
                     out.append(PageResult(start=start, count=count, items=items))
                 if spec.stop_when_short and len(items) < count:
-                    stop.set()
-                    return
+                    eof.mark(start)
         finally:
-            rest = jobs[i:]
+            rest = [job for job in jobs[i:] if not eof.beyond(job[0])]
             if rest:
                 async with q_lock:
                     leftover.extendleft(reversed(rest))

@@ -274,6 +274,35 @@ def _norm_range(start_date, end_date) -> tuple[datetime | None, datetime | None]
     return start_dt, end_dt
 
 
+def _bar_dt(bar: SecurityBar) -> datetime | None:
+    """安全获取 K 线时间戳；服务端返回的 year=0 占位/异常记录返回 None。"""
+    if bar.year < 1900:
+        return None
+    try:
+        return bar.datetime
+    except ValueError:
+        return None
+
+
+def _filter_bars_by_range(
+    bars: Sequence[SecurityBar],
+    start_dt: datetime | None,
+    end_dt: datetime | None,
+) -> list[SecurityBar]:
+    """按 [start_dt, end_dt] 裁剪 K 线，并自动跳过日期无效的占位记录。"""
+    out: list[SecurityBar] = []
+    for b in bars:
+        dt = _bar_dt(b)
+        if dt is None:
+            continue
+        if start_dt is not None and dt < start_dt:
+            continue
+        if end_dt is not None and dt > end_dt:
+            continue
+        out.append(b)
+    return out
+
+
 def _fields_tag(bits: Sequence[int] | None) -> str:
     """字段位集合 -> 缓存键片段。"""
     if not bits:
@@ -529,13 +558,19 @@ class TdxData:
     # ================================================================== #
 
     @framed
-    async def get_universe(self, market: str | None = None) -> list[SecurityInfo]:
+    async def get_universe(
+        self, market: str | None = None, *, full_names: bool = True
+    ) -> list[SecurityInfo]:
         """标的清单（A股证券列表 + 扩展市场商品列表），一次覆盖所有市场。
 
         参数:
             market: 市场选择器 —— ``None``/``"all"``=全部市场；``"sz"/"sh"/"bj"``=A股某市；
                     ``"hk"/"us"/"cffex"/"zz"/"dl"/"shf"/"gz"``=扩展市场（也可用完整枚举名，
                     如 ``"hk_gem"``）。
+            full_names: 是否补全 A股完整名称（默认 ``True``）。A股清单协议 0x0450
+                    仅返回 8 字节 GBK 名称，超过 4 个汉字或带英文后缀的标的会被服务端截断
+                    （如 ``软件ETF富国`` → ``软件ETF``）。默认通过 MAC 0x122B 流水线
+                    批量补全完整名称并单独缓存 1 天；传 ``False`` 可跳过补全以追求极速。
 
         返回:
             ``list[SecurityInfo]``，每条带 ``symbol`` 规范化标的串与 ``kind`` 分类描述。
@@ -557,7 +592,7 @@ class TdxData:
                     ex_items = await self._ex_all()
                 out.extend(it for it in ex_items if it.market == mkt)
             else:
-                out.extend(await self._universe_cn(mkt))
+                out.extend(await self._universe_cn(mkt, full_names=full_names))
         return out
 
     async def sync_decimal_points(self, markets: Sequence[str] = ("sh", "sz")
@@ -593,7 +628,9 @@ class TdxData:
         """权威小数位表当前状态（``source`` / ``stock`` / ``syncing`` 等，排障用）。"""
         return decimal_sync.status()
 
-    async def _universe_cn(self, market: int) -> list[SecurityInfo]:
+    async def _universe_cn(
+        self, market: int, *, full_names: bool = True
+    ) -> list[SecurityInfo]:
         if market in _LIST_UNSUPPORTED_MARKETS:
             if market not in _list_unsupported_warned:
                 _list_unsupported_warned.add(market)
@@ -601,6 +638,15 @@ class TdxData:
                     "市场 %s 的证券清单接口协议不支持（0x053E 无响应），返回空列表；"
                     "该市场标的的报价/K线/逐笔不受影响", market)
             return []
+
+        if full_names:
+            full_key = CacheKey("list", market, extra="full_names")
+
+            async def fetch_full() -> bytes:
+                base = await self._universe_cn(market, full_names=False)
+                return pack_payload(await self._enrich_cn_names(base))
+
+            return unpack_payload(await self._cache.get_or_fetch(full_key, fetch_full))
 
         key = CacheKey("list", market)
 
@@ -616,9 +662,91 @@ class TdxData:
                 concurrency=min(self._std_pool.max_size, 8))
             for it in items:
                 it.symbol = format_symbol(it.market, it.code)
+                if it.name.endswith("\ufffd"):
+                    it.name = it.name.rstrip("\ufffd")
             return pack_payload(items)
 
-        return unpack_payload(await self._cache.get_or_fetch(key, fetch))
+        items = unpack_payload(await self._cache.get_or_fetch(key, fetch))
+        for it in items:
+            if it.name.endswith("\ufffd"):
+                it.name = it.name.rstrip("\ufffd")
+        return items
+
+    async def _enrich_cn_names(self, items: list[SecurityInfo]) -> list[SecurityInfo]:
+        """用 MAC 0x122B 流水线批量补全被 8 字节截断的 A股名称。"""
+        seen: set[tuple[int, str]] = set()
+        pairs: list[tuple[int, str]] = []
+        for it in items:
+            if len(it.name.encode("gbk", errors="ignore")) >= 7:
+                pair = (int(it.market), it.code)
+                if pair not in seen:
+                    seen.add(pair)
+                    pairs.append(pair)
+
+        if not pairs:
+            return list(items)
+
+        batches = [pairs[i:i + _QUOTE_PAGE] for i in range(0, len(pairs), _QUOTE_PAGE)]
+        conc = min(
+            len(batches),
+            self._mac_pool.max_size,
+            _BULK_MAX_CONNS,
+            max(2, len(self._mac_pool.servers)),
+        )
+        await self._mac_pool.warm(conc)
+
+        queue = deque(batches)
+        gate = asyncio.Lock()
+        name_map: dict[tuple[int, str], str] = {}
+
+        async def _fallback_single(cmds: list[MacSymbolQuotesCmd]) -> None:
+            for cmd in cmds:
+                try:
+                    rows = await self._execute_mac(cmd)
+                except Exception:
+                    continue
+                for m in rows:
+                    full = str(m.name).strip()
+                    if full:
+                        name_map[(int(m.market), m.code)] = full
+
+        async def worker() -> None:
+            while True:
+                async with gate:
+                    if not queue:
+                        return
+                    take = min(5, len(queue))
+                    chunk = [queue.popleft() for _ in range(take)]
+                cmds = [MacSymbolQuotesCmd(b, [0x04]) for b in chunk]
+                pc = await self._mac_pool.acquire()
+                try:
+                    results = await pc.execute_pipeline(cmds)
+                except Exception:
+                    await self._mac_pool.release(pc, broken=True)
+                    await _fallback_single(cmds)
+                    continue
+                await self._mac_pool.release(pc)
+                for rows in results:
+                    for m in rows:
+                        full = str(m.name).strip()
+                        if full:
+                            name_map[(int(m.market), m.code)] = full
+
+        await asyncio.gather(*(worker() for _ in range(conc)))
+
+        return [
+            SecurityInfo(
+                market=it.market,
+                code=it.code,
+                name=name_map.get((int(it.market), it.code), it.name),
+                volunit=it.volunit,
+                decimal_point=it.decimal_point,
+                pre_close=it.pre_close,
+                symbol=it.symbol,
+                kind=it.kind,
+            )
+            for it in items
+        ]
 
     async def _ex_all(self) -> list[SecurityInfo]:
         """扩展市场全量商品（一次拉全，缓存1天；按市场过滤在内存里做）。"""
@@ -1028,12 +1156,7 @@ class TdxData:
                                     period=period, adj=adj)
         out: list[SecurityBar] = []
         for s in syms:
-            bars = got.get(s.text) or []
-            if start_dt is not None:
-                bars = [b for b in bars if b.datetime >= start_dt]
-            if end_dt is not None:
-                bars = [b for b in bars if b.datetime <= end_dt]
-            out.extend(bars)
+            out.extend(_filter_bars_by_range(got.get(s.text) or [], start_dt, end_dt))
         return out
 
     def _bulk_channel(self, period: KlinePeriod, adj: Adjust):
@@ -1288,11 +1411,7 @@ class TdxData:
         bars = await self.get_bars(sym.text, period, start=lo, count=hi - lo,
                                    adjust=adjust)
         # 边界可能多拉（页对齐），做精确日期裁剪
-        if start_dt is not None:
-            bars = [b for b in bars if b.datetime >= start_dt]
-        if end_dt is not None:
-            bars = [b for b in bars if b.datetime <= end_dt]
-        return bars
+        return _filter_bars_by_range(bars, start_dt, end_dt)
 
     async def _bars_backtrack(
         self, sym: Symbol, period: KlinePeriod, adjust: Adjust | None,
@@ -1341,7 +1460,9 @@ class TdxData:
                                        adjust=adjust)
             if not bars:
                 return []
-            first = bars[0].datetime
+            first = next((dt for b in bars if (dt := _bar_dt(b)) is not None), None)
+            if first is None:
+                return []
             # 覆盖到 start 即止；跨到自己之前的那一天也算够（K线连续，中间不会缺）
             if start_dt is None or first <= start_dt or first.date() < start_dt.date():
                 break
@@ -1351,11 +1472,7 @@ class TdxData:
         else:
             return None         # 放大到上限仍不够 → 交给二分
 
-        if start_dt is not None:
-            bars = [b for b in bars if b.datetime >= start_dt]
-        if end_dt is not None:
-            bars = [b for b in bars if b.datetime <= end_dt]
-        return bars
+        return _filter_bars_by_range(bars, start_dt, end_dt)
 
     async def _kline_newest_at_zero(self, sym: Symbol, period: KlinePeriod,
                                     adjust: Adjust) -> bool:
@@ -1370,19 +1487,30 @@ class TdxData:
         newest = await self._probe_bar(sym, period, adjust, 0)
         if newest is None:
             return False            # 探不到就别猜，交给二分去处理空数据
+        newest_dt = _bar_dt(newest)
+        if newest_dt is None:
+            return False
         nxt = await self._probe_bar(sym, period, adjust, 1)
-        desc = nxt is None or nxt.datetime < newest.datetime
+        nxt_dt = _bar_dt(nxt) if nxt is not None else None
+        desc = nxt_dt is None or nxt_dt < newest_dt
         self._kline_dir_cache[key] = desc
         return desc
 
     async def _bar_total(self, sym: Symbol, period: KlinePeriod,
                          adjust: Adjust | None, est: int) -> int:
         """指数扩张找K线总根数上界（探测到越界为止）。"""
-        n = est
+        adj = self.default_adjust if adjust is None else adjust
+        route = route_for("kline", adjust=adj, period=period)
+        max_start = 65_535 if route == "standard" and not sym.is_ex else None
+        n = min(est, max_start) if max_start is not None else est
         for _ in range(6):      # 最多放大 64 倍
             if await self._probe_bar(sym, period, adjust, n) is None:
                 return n        # 偏移 n 越界 → 总根数 <= n
+            if max_start is not None and n >= max_start:
+                return max_start
             n *= 2
+            if max_start is not None:
+                n = min(n, max_start)
         return n
 
     async def _offset_descending(self, sym: Symbol, period: KlinePeriod,
@@ -1440,7 +1568,7 @@ class TdxData:
             bars = await run(cmd)
         except (ConnectionError, OSError, asyncio.TimeoutError):
             return None
-        return bars[0] if bars else None
+        return next((b for b in (bars or ()) if _bar_dt(b) is not None), None)
 
     @framed
     async def get_indicators(

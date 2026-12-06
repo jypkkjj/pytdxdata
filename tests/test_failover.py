@@ -327,3 +327,25 @@ async def test_paginator_still_distributes_work_across_conns():
     got = await pag.fetch_all(lambda s, c: (s, c), spec)
     assert len(got) == 600
     assert all(c.served >= 1 for c in conns), "每台连接都该分到活"
+
+
+@pytest.mark.asyncio
+async def test_paginator_short_page_does_not_abort_smaller_offsets():
+    """高偏移 worker 先遇到短页/空页(EOF)时，不能中断正在拉取较小偏移的慢 worker。"""
+    class _SlowLowOffsetConn:
+        def __init__(self, slow_start: int | None = None, total: int = 350) -> None:
+            self.slow_start = slow_start
+            self.total = total
+
+        async def execute(self, cmd):
+            start, count = cmd
+            if start == self.slow_start:
+                await asyncio.sleep(0.05)
+            end = min(start + count, self.total)
+            return list(range(start, end)) if start < self.total else []
+
+    conns = [_SlowLowOffsetConn(slow_start=200), _SlowLowOffsetConn(), _SlowLowOffsetConn()]
+    pag = Paginator(_PagePool(conns), concurrency=3)  # type: ignore[arg-type]
+    spec = PageSpec(page_size=100, total=800, stop_when_short=True)
+    got = await pag.fetch_all(lambda s, c: (s, c), spec)
+    assert got == list(range(350))

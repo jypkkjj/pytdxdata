@@ -140,7 +140,10 @@ async def refresh(td: "TdxData", markets: tuple[str, ...] = DEFAULT_MARKETS,
         m = _CN_NAME.get(name)
         if m is None:
             continue
-        rows = await td.get_universe(name)
+        if hasattr(td, "_universe_cn"):
+            rows = await td._universe_cn(m, full_names=False)
+        else:
+            rows = await td.get_universe(name)
         table: dict[str, int] = {}
         for it in rows:
             dp = int(getattr(it, "decimal_point", 0) or 0)

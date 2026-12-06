@@ -1,0 +1,50 @@
+services:
+  pytdxdata:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pytdxdata:1.0.0
+    container_name: pytdxdata
+    restart: unless-stopped
+    working_dir: /app
+    ports:
+      - "16666:16666"   # JupyterLab (无需密码/Token)
+      - "16667:16667"   # FastAPI (examples/fastapi_server.py)
+      - "16668:16668"   # RPC Server (examples/rpc_server.py)
+    volumes:
+      # 映射宿主机项目源码到容器 /app，修改代码后生效（FastAPI 支持热重载）
+      - .:/app
+      # 容器内独立缓存卷，避免与宿主机 macOS ./tdx_cache 争抢 SQLite WAL 锁
+      - tdx_docker_cache:/var/cache/pytdxdata
+    environment:
+      JUPYTER_PORT: "16666"
+      FASTAPI_PORT: "16667"
+      RPC_PORT: "16668"
+      UVICORN_RELOAD: "1"
+      PYTDXDATA_NATIVE_SO: "/opt/native/_core.abi3.so"
+      PYTHONPATH: "/app/src:/app"
+      TDX_DOCKER_CACHE_ROOT: "/var/cache/pytdxdata"
+      TDX_CACHE_DIR: "/var/cache/pytdxdata/fastapi"
+      RPC_CACHE_DIR: "/var/cache/pytdxdata/rpc"
+      # tdx_ddb 默认 DolphinDB 连接（可按需修改）
+      TDX_DDB_HOST: "${TDX_DDB_HOST:-192.168.50.11}"
+      TDX_DDB_PORT: "${TDX_DDB_PORT:-8848}"
+      TDX_DDB_USER: "${TDX_DDB_USER:-admin}"
+      TDX_DDB_PASSWORD: "${TDX_DDB_PASSWORD:-123456}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket, urllib.request; assert urllib.request.urlopen('http://127.0.0.1:16666/lab', timeout=3).status == 200; assert urllib.request.urlopen('http://127.0.0.1:16667/health', timeout=3).status == 200; s = socket.create_connection(('127.0.0.1', 16668), timeout=3); s.close()",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  tdx_docker_cache:
