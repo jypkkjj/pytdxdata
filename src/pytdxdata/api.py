@@ -34,7 +34,13 @@ from typing import Sequence
 from . import decimal_sync
 from .cache.key import CacheKey
 from .codec.payload import pack_payload, unpack_payload
-from .config import EX_HANDSHAKES, get_ex_hosts, get_mac_hosts, get_standard_hosts
+from .config import (
+    EX_HANDSHAKES,
+    get_ex_handshakes,
+    get_ex_hosts,
+    get_mac_hosts,
+    get_standard_hosts,
+)
 from .frames import framed, get_backend, to_frame
 from .models import (
     Adjust,
@@ -473,7 +479,7 @@ class TdxData:
         self._ex_pool = ExPool(self._ex_servers, timeout=timeout,
                                 min_size=min(pool_min, 2), max_size=min(pool_max, 6),
                                 per_server_cap=ex_pool_cap,
-                                handshake_map=EX_HANDSHAKES)
+                                handshake_map={**EX_HANDSHAKES, **get_ex_handshakes()})
         # 缓存后端：有 Rust _core 扩展 → NativeCache（编排在 Rust），
         # 否则回退纯 Python CacheManager；12 个 get_or_fetch 调用点签名不变。
         from .cache.native_adapter import make_cache
@@ -2613,23 +2619,36 @@ class TdxData:
             await self._mac_pool.release(pc)
 
     async def _execute_ex(self, cmd) -> object:
-        """EX扩展市场单命令执行（连接池+失败/空结果重建）。"""
-        conn = await self._ex_pool.acquire()
+        """EX扩展市场单命令执行（连接池+失败/空结果切换主机重试）。"""
+        # MAC EX 命令（0x122B 报价 / 0x122F 逐笔）仅 login 节点支持，setup 节点（如 116.205.143.214）会静默超时
+        req_handshake = (
+            "login"
+            if isinstance(cmd, (MacSymbolQuotesCmd, MacTransactionCmd))
+            else None
+        )
+        tried: set[str] = set()
+        conn = await self._ex_pool.acquire(handshake=req_handshake)
         try:
             for attempt in range(3):
                 try:
                     result = await conn.execute(cmd)
-                    # 空结果可能是login会话失效（服务器静默返回0条）→ 新连接重试
+                    # 空结果可能是login会话失效（服务器静默返回0条）→ 换节点/新连接重试
                     if result in (None, []) and attempt < 2:
+                        tried.add(conn.host)
                         await self._ex_pool.release(conn, broken=True)
-                        conn = await self._ex_pool.acquire()
+                        conn = await self._ex_pool.acquire(
+                            avoid=tried, handshake=req_handshake
+                        )
                         continue
                     return result
                 except Exception:
                     if attempt >= 2:
                         raise
+                    tried.add(conn.host)
                     await self._ex_pool.release(conn, broken=True)
-                    conn = await self._ex_pool.acquire()
+                    conn = await self._ex_pool.acquire(
+                        avoid=tried, handshake=req_handshake
+                    )
         finally:
             await self._ex_pool.release(conn)
 

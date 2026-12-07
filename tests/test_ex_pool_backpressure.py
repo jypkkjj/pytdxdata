@@ -114,3 +114,29 @@ async def test_release_notifies_waiters(patch_conn):
     c2 = await pool.acquire()          # 槽位被回收→扩容新建
     assert c2 is not c1
     await pool.release(c2)
+
+
+async def test_acquire_filters_by_handshake_and_avoids_broken_host(patch_conn):
+    """MAC-EX 命令需过滤 setup 节点，且 broken 释放后优先切到其它健康主机。"""
+    pool = ExPool(
+        ["setup1", "login1", "login2"],
+        min_size=0,
+        max_size=2,
+        per_server_cap=1,
+        handshake_map={"setup1": "setup", "login1": "login", "login2": "login"},
+    )
+    await pool.start()
+
+    c_setup = await pool.acquire(handshake="setup")
+    assert c_setup.host == "setup1"
+    await pool.release(c_setup)
+
+    # 即使 idle 里已有 setup1，请求 login 握手时也绝不能借出 setup1
+    c_login1 = await pool.acquire(handshake="login")
+    assert c_login1.host == "login1"
+
+    # login1 执行失败被 broken 释放后，带 avoid={"login1"} 重试应切到 login2
+    await pool.release(c_login1, broken=True)
+    c_login2 = await pool.acquire(avoid={"login1"}, handshake="login")
+    assert c_login2.host == "login2"
+    await pool.release(c_login2)

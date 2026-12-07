@@ -93,7 +93,16 @@ class ExPool:
             self._server_count.clear()
             self._cond.notify_all()
 
-    async def acquire(self, timeout: float | None = None) -> ExTdxConnection:
+    def _host_handshake(self, host: str) -> str:
+        return self.handshake_map.get(host, self.handshake)
+
+    async def acquire(
+        self,
+        timeout: float | None = None,
+        *,
+        avoid: set[str] | None = None,
+        handshake: str | None = None,
+    ) -> ExTdxConnection:
         """借出一条连接；无空闲且无法扩容时排队等待 release 唤醒。
 
         timeout 默认取 self.acquire_timeout（30s）；传 None 表示无限等待。
@@ -101,37 +110,78 @@ class ExPool:
         if timeout is None:
             timeout = self.acquire_timeout
         deadline = None if timeout is None else time.monotonic() + timeout
-        avoid: set[str] = set()   # 本次 acquire 里已经握手失败、别再试的主机
+        # 若调用方指定了握手模式但池内根本没有对应主机（如单主机 mock 测试），忽略过滤兜底
+        if handshake is not None and not any(
+            self._host_handshake(h) == handshake for h in self.servers
+        ):
+            handshake = None
+        prefer_avoid = set(avoid) if avoid else set()
+        connect_avoid: set[str] = set()   # 本次 acquire 里已经握手失败、别再试的主机
         while True:
             new_conn = None
             new_host = None
             async with self._cond:
-                # 1. 优先借用空闲连接（过期则丢弃，槽位在锁内回收）
-                if self._idle:
-                    _, conn = self._idle.pop()
-                    fresh = time.monotonic() - conn.last_used < 30.0
-                    if conn.alive and fresh:
-                        return conn
-                    # 连接空闲过久（login会话可能失效）→ 丢弃，槽位让给扩容
-                    self._total = max(0, self._total - 1)
-                    self._server_count[conn.host] = max(0, self._server_count.get(conn.host, 0) - 1)
-                    self._schedule_close(conn)
+                # 1. 优先借用空闲连接（过期/不兼容则跳过或清理）
+                now = time.monotonic()
+                picked_idx: int | None = None
+                for idx in range(len(self._idle) - 1, -1, -1):
+                    _, conn = self._idle[idx]
+                    fresh = now - conn.last_used < 30.0
+                    if not (conn.alive and fresh):
+                        self._idle.pop(idx)
+                        self._total = max(0, self._total - 1)
+                        self._server_count[conn.host] = max(
+                            0, self._server_count.get(conn.host, 0) - 1
+                        )
+                        self._schedule_close(conn)
+                        continue
+                    if handshake is not None and self._host_handshake(conn.host) != handshake:
+                        continue
+                    if conn.host in (connect_avoid | prefer_avoid):
+                        continue
+                    picked_idx = idx
+                    break
+                if picked_idx is not None:
+                    return self._idle.pop(picked_idx)[1]
 
-                # 2. 可扩容 → 锁内预留槽位，锁外建连（不能持锁做网络 IO）
+                # 2. 若满池仅因空闲队列被其它握手模式占用，先淘汰 1 条腾出扩容槽位
+                if self._total >= self.max_size and handshake is not None:
+                    for idx in range(len(self._idle)):
+                        _, conn = self._idle[idx]
+                        if self._host_handshake(conn.host) != handshake:
+                            self._idle.pop(idx)
+                            self._total = max(0, self._total - 1)
+                            self._server_count[conn.host] = max(
+                                0, self._server_count.get(conn.host, 0) - 1
+                            )
+                            self._schedule_close(conn)
+                            break
+
+                # 3. 可扩容 → 锁内预留槽位，锁外建连（不能持锁做网络 IO）
                 if self._total < self.max_size and self.servers:
-                    host = self._next_available_server(avoid)
+                    host = self._next_available_server(
+                        connect_avoid | prefer_avoid, handshake=handshake
+                    )
+                    if host is None and prefer_avoid:
+                        host = self._next_available_server(
+                            connect_avoid, handshake=handshake
+                        )
                     if host is not None:
                         self._total += 1
                         self._server_count[host] = self._server_count.get(host, 0) + 1
                         new_conn = ExTdxConnection(
-                            host, 7727, self.timeout,
-                            self.handshake_map.get(host, self.handshake))
+                            host, 7727, self.timeout, self._host_handshake(host)
+                        )
                         new_host = host
-                    elif avoid and all(h in avoid for h in self.servers):
-                        # 所有主机本次都试过了、全失败：等下去也不会有结果
+                    elif connect_avoid and all(
+                        h in connect_avoid
+                        for h in self.servers
+                        if handshake is None or self._host_handshake(h) == handshake
+                    ):
+                        # 所有可用主机本次都建连失败：等下去也不会有结果
                         raise ExPoolTimeoutError(self, timeout)
 
-                # 3. 没抢到槽位 → 在锁内排队等 release 唤醒（waiter 必须持锁）
+                # 4. 没抢到槽位 → 在锁内排队等 release 唤醒（waiter 必须持锁）
                 if new_conn is None:
                     now = time.monotonic()
                     if deadline is not None and now >= deadline:
@@ -153,7 +203,7 @@ class ExPool:
                 return new_conn
             except Exception as e:
                 log.warning("EX扩容失败 %s: %s", new_host, str(e)[:60])
-                avoid.add(new_host)   # type: ignore[arg-type]
+                connect_avoid.add(new_host)   # type: ignore[arg-type]
                 async with self._cond:
                     self._total = max(0, self._total - 1)
                     self._server_count[new_host] = max(0, self._server_count.get(new_host, 0) - 1)
@@ -161,13 +211,20 @@ class ExPool:
                     self._cond.notify_all()
                 continue
 
-    def _next_available_server(self, avoid: set[str] | None = None) -> str | None:
+    def _next_available_server(
+        self,
+        avoid: set[str] | None = None,
+        *,
+        handshake: str | None = None,
+    ) -> str | None:
         """挑一台**未达并发上限**的主机：优先未冷却的，冷却中的只在别无选择时用。"""
         avoid = avoid or set()
         fallback: str | None = None
         now = time.monotonic()
         for h in self.servers:
             if h in avoid:
+                continue
+            if handshake is not None and self._host_handshake(h) != handshake:
                 continue
             if self._server_count.get(h, 0) >= self.per_server_cap:
                 continue
@@ -193,6 +250,8 @@ class ExPool:
             if broken or not conn.alive:
                 self._total = max(0, self._total - 1)
                 self._server_count[conn.host] = max(0, self._server_count.get(conn.host, 0) - 1)
+                if broken:
+                    self._fail_until[conn.host] = time.monotonic() + self.FAIL_COOLDOWN
                 self._schedule_close(conn)
             else:
                 self._idle.append((conn.host, conn))
