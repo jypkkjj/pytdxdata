@@ -105,6 +105,9 @@ python -m tdx_ddb -v bars --types index other --periods min_5 --mode all
 python -m tdx_ddb -v bars --types etf --periods min_5 --mode all
 python -m tdx_ddb -v bars --types stock --periods min_5 --mode all
 
+# 全量15分钟线
+python -m tdx_ddb -v bars --types index etf stock --periods min_15 --mode all
+
 # 全量30分钟线
 python -m tdx_ddb -v bars --types index etf stock --periods min_30 --mode all
 
@@ -123,7 +126,7 @@ python -m tdx_ddb -v xdxr --types stock etf
 python -m tdx_ddb --no-progress bars --types stock --periods day
 
 # 启动每日收盘后自动增量调度器（默认启动先跑一次，之后工作日 15:35:00 依次执行：
-# save_universe(sh/sz) -> save_history_bar(stock/index/etf, day/min_1/min_5/min_30) -> save_xdxr(stock/etf)）
+# save_universe(sh/sz) -> save_history_bar(stock/index/etf, day/min_1/min_5/min_15/min_30) -> save_xdxr(stock/etf)）
 python -m tdx_ddb.scheduler
 # 仅等待定时触发，或按需自定义时间 / 仅单次执行（适合系统 cron）
 python -m tdx_ddb.scheduler --no-run-on-start --time 15:45:00 --days 1 2 3 4 5
@@ -135,13 +138,13 @@ python -m tdx_ddb.scheduler --skip-xdxr
 ### 3.1 `880823` 与自定义 `other` 列表说明
 
 - **沪市 `88` 板块指数（如 `880823` 微盘股）已包含在 `index` 中**：
-  通达信沪市代码表包含 `88xxxx` 板块指数，`classify_universe()` 按 `SH_INDEX_PREFIXES = ("000", "88", "999")` 会将 **`sh880823`** 归入 `index`。因此 `python -m tdx_ddb.scheduler`（默认 `data_types=("stock", "index", "etf")`）会每天自动增量同步 `sh880823` 的 `day` / `min_1` / `min_5` / `min_30`。
+  通达信沪市代码表包含 `88xxxx` 板块指数，`classify_universe()` 按 `SH_INDEX_PREFIXES = ("000", "88", "999")` 会将 **`sh880823`** 归入 `index`。因此 `python -m tdx_ddb.scheduler`（默认 `data_types=("stock", "index", "etf")`）会每天自动增量同步 `sh880823` 的 `day` / `min_1` / `min_5` / `min_15` / `min_30`。
   - **查询口径提示**：库内由 `index` 同步的标的代码为 **`sh880823`**，用 `get_bars("sh880823", ...)` 或 SQL 查询时请带 `sh` 前缀；裸 6 位 `"880823"` 会被 `parse_symbol` 保留为 `"880823"`（仅在通过 `other` 单独下载过裸代码时才有数据）。
 - **单次 CLI（`python -m tdx_ddb`）支持 `--other` 参数**：
   `bars` 和 `xdxr` 子命令可直接用 `--types` 与 `--other` 指定自定义代码列表（不传 `--other` 时默认为 `["880823"]`）：
   ```bash
   # 增量下载 stock/index/etf/other（多个自定义代码以空格分隔）
-  python -m tdx_ddb bars --types stock index etf other --other sh880823 bj920992 hk00700 --periods day min_1 min_5 min_30
+  python -m tdx_ddb bars --types stock index etf other --other sh880823 bj920992 hk00700 --periods day min_1 min_5 min_15 min_30
   ```
 - **调度器（`python -m tdx_ddb.scheduler`）自定义 `other` 需在代码中配置**：
   `tdx_ddb.scheduler` 命令行暂不提供 `--types` / `--other` 参数；如需把沪深代码表之外的自定义 `other` 列表纳入每日收盘后定时同步，请在 Python 脚本中组合 `Scheduler`（或用系统 `cron` 定时调用上面的 `python -m tdx_ddb bars`）：
@@ -156,7 +159,7 @@ python -m tdx_ddb.scheduler --skip-xdxr
       save_universe(["sh", "sz"], config=cfg)
       save_history_bar(
           data_types=["stock", "index", "etf", "other"],
-          periods=["day", "min_1", "min_5", "min_30"],
+          periods=["day", "min_1", "min_5", "min_15", "min_30"],
           mode="incremental",
           other_codes=["bj920992", "hk00700"],
           config=cfg,
@@ -210,7 +213,7 @@ docker compose exec pytdxdata python -m tdx_ddb -v xdxr --types stock etf
 # 后台或重定向日志时可禁用进度条
 docker compose exec -T pytdxdata python -m tdx_ddb --no-progress bars --types stock --periods day
 
-# 容器内后台常驻每日收盘后自动增量调度（含 save_universe + 增量 day/min_1/min_5/min_30 + save_xdxr）
+# 容器内后台常驻每日收盘后自动增量调度（含 save_universe + 增量 day/min_1/min_5/min_15/min_30 + save_xdxr）
 docker compose exec -d pytdxdata python -m tdx_ddb.scheduler --no-run-on-start --time 15:35:00
 # 或在宿主机用 cron 触发容器单次同步
 docker compose exec -T pytdxdata python -m tdx_ddb.scheduler --once

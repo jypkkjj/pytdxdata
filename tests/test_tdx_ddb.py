@@ -1079,6 +1079,6 @@ def test_sync_after_close_orchestrates_universe_bars_and_xdxr(monkeypatch: pytes
     assert called == [
         ("tables", cfg),
         ("universe", ["sh", "sz"]),
-        ("bars", (["stock", "index", "etf"], ["day", "min_1", "min_5", "min_30"], "incremental")),
+        ("bars", (["stock", "index", "etf"], ["day", "min_1", "min_5", "min_15", "min_30"], "incremental")),
         ("xdxr", ["stock", "etf"]),
     ]
