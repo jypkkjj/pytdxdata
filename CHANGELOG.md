@@ -8,7 +8,7 @@
 
 - **新增 `tdx_ddb`（pytdxdata -> DolphinDB 数据下载、查询与本地复权工具包）**（`tdx_ddb/`）：
   - **库表建模**（`tdx_ddb/schema.py`、`tdx_ddb/config.py`）：按 `dfs://tdx_meta`（OLAP：`universe`、`xdxr`）、`dfs://tdx_day`（TSDB 年分区：`day`/`week`/`month`/`season`/`year`/`year_alt`）和 `dfs://tdx_min`（TSDB 月 + `symbol` 复合分区：`min_1`~`min_60`）构建；配置 `DdbConfig` 支持 `TDX_DDB_*` 环境变量覆盖。
-  - **代码表同步**（`tdx_ddb/universe.py`）：提供 `save_universe`、`async_save_universe`、`load_universe` 与 `classify_universe`（沪深股票/指数/ETF 分类）。
+  - **代码表同步与查询**（`tdx_ddb/universe.py`）：提供 `save_universe`、`async_save_universe`、`get_universe`（首参支持 `sh`/`sz`/`hk` 与 `stock`/`index`/`etf` 及其组合过滤，并支持 `data_types`/`symbols` 过滤读取 DolphinDB 代码表）、`load_universe` 与 `classify_universe`（沪深股票/指数/ETF 分类）。
   - **历史与增量 K 线同步**（`tdx_ddb/history_bar.py`、`tdx_ddb/_progress.py`）：支持 `save_history_bar` / `async_save_history_bar`，覆盖 `KlinePeriod` 全部 12 种周期，自动按库内最新时间增量续传或全量回补，支持进度条与总下载耗时输出。
   - **除权除息 / 股本变动同步**（`tdx_ddb/xdxr.py`）：采用统一 16 字段 `xdxr` 宽表覆盖 1~14 类非等长事件并保留同日多类别记录；提供 `save_xdxr` / `async_save_xdxr` / `load_xdxr`。
   - **本地前/后复权读取**（`tdx_ddb/query.py`）：新增与 `TdxData.get_bars` 口径一致的 `get_bars` 与 `apply_xdxr_adjust`，基于 DolphinDB 不复权数据与 `xdxr` 表实时计算前复权（`qfq`）与后复权（`hfq`），支持通达信精确递推（`fq_mode="tdx"`）与等比复权因子（`fq_mode="ratio"`）两种模式；覆盖 `category=1` 分红送配与 `category=11` 扩缩股（忽略 `category=12` 非流通股缩股），后复权锚定日线首日，支持分钟线、日期范围及 `start`/`count` 尾部窗口下推。
@@ -16,7 +16,7 @@
   - **每日收盘后自动增量调度**（`tdx_ddb/scheduler.py`）：新增 `Scheduler`（支持跨午夜窗口、同日防重入与异常隔离）与 `sync_after_close`（依次执行 `save_universe` -> `save_history_bar` 增量 `stock`/`index`/`etf` 日线/1分钟/5分钟/30分钟 -> `save_xdxr`），提供 `python -m tdx_ddb.scheduler`（支持 `--time`、`--days`、`--no-run-on-start`、`--once`、`--skip-xdxr` 及 `SIGINT`/`SIGTERM` 优雅退出），并在 `tdx_ddb/__init__.py` 延迟导出。
 - **A 股清单完整名称补全**（`src/pytdxdata/api.py`）：`TdxData.get_universe(..., full_names=True)` 默认通过 MAC 0x122B 流水线补全标准清单协议 8 字节 GBK 截断名称并缓存 1 天（可传 `full_names=False` 跳过）。
 - **服务化示例与 Docker 多服务部署**：
-  - 新增 FastAPI HTTP 服务（`examples/fastapi_server.py`）与轻量 TCP RPC 服务/客户端（`examples/rpc_server.py`、`examples/rpc_client.py`）及配套使用文档，现已一并暴露 `tdx_ddb.get_bars` 接口（HTTP `GET /ddb/bars`、`GET /ddb/bars/{symbol}` 与 RPC `ddb_get_bars`），支持远程按需读取 DolphinDB K 线并计算前/后复权。
+  - 新增 FastAPI HTTP 服务（`examples/fastapi_server.py`）与轻量 TCP RPC 服务/客户端（`examples/rpc_server.py`、`examples/rpc_client.py`）及配套使用文档，现已一并暴露 `tdx_ddb.get_universe` 与 `tdx_ddb.get_bars` 接口（HTTP `GET /ddb/universe`、`GET /ddb/bars`、`GET /ddb/bars/{symbol}` 与 RPC `ddb_get_universe`、`ddb_get_bars`），支持远程按需读取 DolphinDB 标的清单与 K 线并计算前/后复权。
   - 新增 Docker 一键编排与文档（`Dockerfile`、`docker-compose.yml`、`.dockerignore`、`docker/entrypoint.py`、`docker/README.md`）：单容器同时启动 JupyterLab（`16666`，无密码）、FastAPI（`16667`，热重载）和 RPC Server（`16668`），支持宿主机源码挂载 `/app`、多阶段编译 Linux Rust 扩展至 `/opt/native/_core.abi3.so`、独立缓存卷隔离、`host.docker.internal` 与外部 DolphinDB 连接、`/etc/profile.d/venv.sh` 自动激活 `/opt/venv`，并将精简后运行镜像控制在 `425 MB`。
 
 ### 修复

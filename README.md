@@ -109,10 +109,13 @@ curl -o ~/.workbuddy/skills/pytdxdata/SKILL.md --create-dirs \
   https://raw.githubusercontent.com/openbot-coder/pytdxdata/main/SKILL.md
 ```
 
-## 示例
+## 示例与持久化扩展
 
 - [`examples/quickstart.py`](https://github.com/openbot-coder/pytdxdata/blob/main/examples/quickstart.py) — 报价 / K线 / 分时 / 板块
 - [`examples/server_files.py`](https://github.com/openbot-coder/pytdxdata/blob/main/examples/server_files.py) — 板块 / 行业 / 财报 下载 + 解析
+- [`tdx_ddb/README.md`](tdx_ddb/README.md) — DolphinDB 建库落库、全量/增量 K 线与除权除息同步、本地前/后复权读取（`get_universe` / `get_bars`）及收盘后定时调度
+- [`examples/FASTAPI_USAGE.md`](examples/FASTAPI_USAGE.md) / [`examples/RPC_USAGE.md`](examples/RPC_USAGE.md) — FastAPI HTTP 与轻量 TCP RPC 服务（含 `/ddb/universe`、`/ddb/bars` 与 `ddb_get_universe` / `ddb_get_bars`）
+- [`docker/README.md`](docker/README.md) — JupyterLab + FastAPI + RPC Docker 一键部署指南
 
 ## 开发
 

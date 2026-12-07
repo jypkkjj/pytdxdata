@@ -11,7 +11,7 @@ import pandas as pd
 
 from pytdxdata import TdxData
 from pytdxdata.models import ExMarket, Market, SecurityInfo
-from pytdxdata.symbols import ALL, market_targets, parse_symbol
+from pytdxdata.symbols import ALL, market_targets, parse_symbol, parse_symbols
 
 from ._helpers import (
     append_dataframe,
@@ -332,6 +332,64 @@ def save_universe(
     )
 
 
+_UNIVERSE_DATA_TYPES: tuple[str, ...] = ("stock", "index", "etf", "all")
+
+
+def _normalize_universe_frame(df: pd.DataFrame | None) -> pd.DataFrame:
+    """规范化 ``universe`` DataFrame 的列序与数据类型。"""
+    if df is None or df.empty:
+        return _empty_universe_df()
+    out = df.copy()
+    for col in UNIVERSE_COLUMNS:
+        if col not in out.columns:
+            out[col] = ""
+    out = out[list(UNIVERSE_COLUMNS)]
+    out["market"] = out["market"].fillna("").astype(str).str.strip()
+    out["code"] = out["code"].fillna("").astype(str).str.strip()
+    out["name"] = out["name"].fillna("").astype(str).str.strip()
+    out["volunit"] = pd.to_numeric(out["volunit"], errors="coerce").fillna(0).astype("int32")
+    out["decimal_point"] = (
+        pd.to_numeric(out["decimal_point"], errors="coerce").fillna(2).astype("int32")
+    )
+    out["pre_close"] = pd.to_numeric(out["pre_close"], errors="coerce").fillna(0.0).astype("float64")
+    out["symbol"] = out["symbol"].fillna("").astype(str).str.strip()
+    out["kind"] = out["kind"].fillna("").astype(str).str.strip()
+    return out.reset_index(drop=True)
+
+
+def _universe_market_labels(markets: str | Sequence[str] | None) -> list[str] | None:
+    if markets is None:
+        return None
+    req_markets, replace_all = _normalize_markets(markets)
+    if replace_all:
+        return None
+    labels: list[str] = []
+    for m in req_markets:
+        for mkt_id, ch in market_targets(m):
+            labels.append(_market_label_from_target(mkt_id, ch))
+    return list(dict.fromkeys(labels))
+
+
+def _normalize_universe_data_types(data_types: str | Sequence[str]) -> list[str]:
+    items = [data_types] if isinstance(data_types, str) else list(data_types)
+    if not items:
+        raise ValueError(
+            f"data_types 不能为空，可选: {', '.join(_UNIVERSE_DATA_TYPES)}"
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        key = str(item).strip().lower()
+        if key not in _UNIVERSE_DATA_TYPES:
+            raise ValueError(
+                f"不支持的 data_types={item!r}，可选: {', '.join(_UNIVERSE_DATA_TYPES)}"
+            )
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
 def load_universe(
     markets: str | Sequence[str] | None = None,
     *,
@@ -340,26 +398,137 @@ def load_universe(
 ) -> pd.DataFrame:
     """从 DolphinDB 读取 ``universe`` 代码表，可按 ``markets`` 过滤。"""
     cfg = config or DdbConfig()
+    labels = _universe_market_labels(markets)
     with ddb_session(cfg, session) as conn:
         if not conn.existsTable(cfg.meta_db, cfg.universe_table):
             return _empty_universe_df()
         db_q = _ddb_quote(cfg.meta_db)
         tbl_q = _ddb_quote(cfg.universe_table)
-        if markets is None:
+        if not labels:
             sql = f"select * from loadTable({db_q}, {tbl_q})"
         else:
-            req_markets, replace_all = _normalize_markets(markets)
-            if replace_all:
-                sql = f"select * from loadTable({db_q}, {tbl_q})"
-            else:
-                labels: list[str] = []
-                for m in req_markets:
-                    for mkt_id, ch in market_targets(m):
-                        labels.append(_market_label_from_target(mkt_id, ch))
-                vec = sql_string_list(list(dict.fromkeys(labels)))
-                sql = f"select * from loadTable({db_q}, {tbl_q}) where market in {vec}"
+            vec = sql_string_list(labels)
+            sql = f"select * from loadTable({db_q}, {tbl_q}) where market in {vec}"
         df = conn.run(sql)
         return df if isinstance(df, pd.DataFrame) else _empty_universe_df()
+
+
+_ASSET_DATA_TYPES: tuple[str, ...] = ("stock", "index", "etf")
+
+
+def _resolve_universe_filters(
+    market: str | Sequence[str] | None,
+    data_types: str | Sequence[str] | None,
+) -> tuple[list[str] | None, list[str] | None]:
+    """解析 ``get_universe`` 的 ``market``（兼容市场名与 ``stock/index/etf``）与 ``data_types``。"""
+    explicit_types = (
+        _normalize_universe_data_types(data_types)
+        if data_types is not None
+        else None
+    )
+
+    inferred_types: list[str] = []
+    explicit_markets: list[str] = []
+    has_all = False
+
+    if market is not None:
+        raw_items = [market] if isinstance(market, str) else list(market)
+        if not raw_items:
+            raise ValueError("market 不能为空")
+        seen_types: set[str] = set()
+        seen_markets: set[str] = set()
+        for item in raw_items:
+            key = str(item).strip().lower()
+            if not key or key == ALL:
+                has_all = True
+                continue
+            if key in _ASSET_DATA_TYPES:
+                if key not in seen_types:
+                    seen_types.add(key)
+                    inferred_types.append(key)
+            else:
+                market_targets(key)
+                if key not in seen_markets:
+                    seen_markets.add(key)
+                    explicit_markets.append(key)
+
+    if explicit_types is None:
+        types_norm = inferred_types or None
+    elif not inferred_types:
+        types_norm = explicit_types
+    elif ALL in explicit_types:
+        types_norm = inferred_types
+    else:
+        types_norm = [t for t in inferred_types if t in explicit_types]
+
+    if has_all or market is None:
+        labels: list[str] | None = None
+    elif explicit_markets:
+        labels = _universe_market_labels(explicit_markets)
+    elif types_norm is not None and ALL not in types_norm:
+        labels = ["sh", "sz"]
+    else:
+        labels = None
+
+    if labels is None and types_norm is not None and ALL not in types_norm:
+        labels = ["sh", "sz"]
+
+    return labels, types_norm
+
+
+def get_universe(
+    market: str | Sequence[str] | None = None,
+    *,
+    data_types: str | Sequence[str] | None = None,
+    symbols: str | Sequence[str] | None = None,
+    config: DdbConfig | None = None,
+    session: Any | None = None,
+) -> pd.DataFrame:
+    """从 DolphinDB ``universe`` 表读取代码清单，支持按市场、资产类别或标的过滤。
+
+    参数:
+        market: 市场或资产类别选择器 —— ``None`` / ``'all'`` 返回库中全部市场；
+            支持市场名（如 ``'sh'``、``'sz'``、``'hk'``、``['sh', 'sz']``）、
+            资产类别（``'stock'``、``'index'``、``'etf'``、``['stock', 'etf']``），
+            以及两者混传（如 ``['sh', 'etf']`` 表示沪市 ETF）。
+        data_types: 可选资产类别过滤（基于 :func:`classify_universe` 的沪深前缀规则），
+            支持 ``'stock'``、``'index'``、``'etf'``、``'all'`` 或其组合。
+        symbols: 可选标的过滤，支持单个（如 ``'sz000001'``）或序列（如 ``['sz000001', 'sh600000']``）。
+        config: DolphinDB 连接与库表配置。
+        session: 可选外部已连接的 ``dolphindb.session``。
+    """
+    labels, types_norm = _resolve_universe_filters(market, data_types)
+    wanted_symbols = (
+        [sym.text for sym in parse_symbols(symbols)]
+        if symbols is not None
+        else None
+    )
+    if types_norm is not None and len(types_norm) == 0:
+        return _empty_universe_df()
+    cfg = config or DdbConfig()
+
+    with ddb_session(cfg, session) as conn:
+        if not conn.existsTable(cfg.meta_db, cfg.universe_table):
+            return _empty_universe_df()
+        db_q = _ddb_quote(cfg.meta_db)
+        tbl_q = _ddb_quote(cfg.universe_table)
+        conds: list[str] = []
+        if labels:
+            conds.append(f"market in {sql_string_list(labels)}")
+        if wanted_symbols:
+            conds.append(f"symbol in {sql_string_list(wanted_symbols)}")
+        where_sql = f" where {' and '.join(conds)}" if conds else ""
+        sql = f"select * from loadTable({db_q}, {tbl_q}){where_sql}"
+        raw = conn.run(sql)
+
+    df = _normalize_universe_frame(raw if isinstance(raw, pd.DataFrame) else None)
+    if types_norm is not None and ALL not in types_norm and not df.empty:
+        groups = classify_universe(df, other_codes=())
+        wanted: set[str] = set()
+        for t in types_norm:
+            wanted.update(groups[t])
+        df = df[df["symbol"].isin(wanted)].reset_index(drop=True)
+    return df if not df.empty else _empty_universe_df()
 
 
 def classify_universe(

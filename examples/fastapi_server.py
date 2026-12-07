@@ -3,7 +3,7 @@
 覆盖 pytdxdata 1.0.0 全部对外接口：
 - `TdxData` 全部 35 个统一聚合方法（标的清单 / 报价 / K线 / 指标 / 逐笔 / 分时 /
   基本面 / 市场统计 / 板块 / 指数成分成交汇总 / 服务器文件 / 小数位同步 / Arrow & Parquet 导出）
-- `tdx_ddb.get_bars`（DolphinDB 本地行情与前/后复权读取：`/ddb/bars`、`/ddb/bars/{symbol}`）
+- `tdx_ddb.get_bars` / `tdx_ddb.get_universe`（DolphinDB 本地标的清单、K线与前/后复权读取：`/ddb/universe`、`/ddb/bars`、`/ddb/bars/{symbol}`）
 - `pytdxdata.frames`（Polars / Pandas DataFrame 输出）
 - `pytdxdata._native` & `pytdxdata.fields`（Rust 扩展信息与 142 字段字典）
 - `pytdxdata.raw.TdxSession`（41 个底层协议 Cmd 1:1 直通）
@@ -63,6 +63,7 @@ import pandas as pd
 
 from tdx_ddb import DdbConfig
 from tdx_ddb import get_bars as ddb_get_bars
+from tdx_ddb import get_universe as ddb_get_universe
 from tdx_ddb.config import parse_period as parse_ddb_period
 
 # CLI 同款周期别名 -> KlinePeriod（含 YEAR_ALT）
@@ -185,6 +186,22 @@ def _ddb_fq_mode(value: str) -> str:
     return key
 
 
+def _parse_ddb_markets(value: str) -> str | list[str]:
+    parts = [p.strip().lower() for p in value.split(",") if p.strip()]
+    if not parts:
+        raise HTTPException(400, "market 不能为空")
+    if len(parts) == 1:
+        return parts[0]
+    return parts
+
+
+def _parse_ddb_data_types(value: str) -> list[str]:
+    parts = [p.strip().lower() for p in value.split(",") if p.strip()]
+    if not parts:
+        raise HTTPException(400, "data_types 不能为空")
+    return parts
+
+
 def _parse_fields(fields: str | None) -> list[int] | None:
     if not fields:
         return None
@@ -257,7 +274,7 @@ def _serialize_bar(b) -> dict[str, Any]:
     }
 
 
-def _serialize_ddb_bars(df: Any) -> list[dict[str, Any]]:
+def _serialize_ddb_frame(df: Any) -> list[dict[str, Any]]:
     if df is None or df.empty:
         return []
     rows: list[dict[str, Any]] = []
@@ -514,7 +531,41 @@ async def kline(
     return jsonable_encoder([_serialize_bar(b) for b in bars])
 
 
-# ---------- DolphinDB 本地行情与复权读取 (tdx_ddb.get_bars) ----------
+# ---------- DolphinDB 本地标的清单、行情与复权读取 (tdx_ddb) ----------
+
+@app.get("/ddb/universe", summary="读取 DolphinDB 本地标的清单（支持按市场 / stock,index,etf / 标的过滤）")
+async def ddb_universe(
+    market: str = Query(
+        "all",
+        description="市场或资产类别过滤：all/sz/sh/bj/hk/us/stock/index/etf 或逗号分隔（如 sh,sz / stock,etf / sh,etf）",
+    ),
+    data_types: str | None = Query(None, description="可选资产类别（沪深）：stock/index/etf/all 或逗号分隔组合"),
+    symbols: str | None = Query(None, description="可选标的代码过滤，逗号分隔，如 sz000001,sh600000"),
+    offset: int = Query(0, ge=0, description="分页起始偏移"),
+    limit: int = Query(1000, ge=0, description="返回条数上限，0 = 全部（全市场约 5 万条，慎用）"),
+):
+    market_arg = _parse_ddb_markets(market)
+    types_arg = _parse_ddb_data_types(data_types) if data_types is not None else None
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    cfg = DdbConfig.from_env()
+    df = await asyncio.to_thread(
+        ddb_get_universe,
+        market_arg,
+        data_types=types_arg,
+        symbols=sym_list,
+        config=cfg,
+    )
+    all_rows = _serialize_ddb_frame(df)
+    total = len(all_rows)
+    items = all_rows[offset:] if limit == 0 else all_rows[offset : offset + limit]
+    return jsonable_encoder({
+        "market": market,
+        "data_types": data_types,
+        "total": total,
+        "returned": len(items),
+        "items": items,
+    })
+
 
 async def _query_ddb_bars(
     symbols: str | list[str],
@@ -547,7 +598,7 @@ async def _query_ddb_bars(
         round_digits=round_digits,
         config=cfg,
     )
-    return _serialize_ddb_bars(df)
+    return _serialize_ddb_frame(df)
 
 
 @app.get("/ddb/bars", summary="批量读取 DolphinDB 本地 K线（支持本地前/后复权）")

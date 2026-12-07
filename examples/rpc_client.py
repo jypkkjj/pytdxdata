@@ -3,7 +3,7 @@
 特点：
 - **零第三方依赖**：仅依赖 Python 标准库（socket / json / struct / base64），可直接复制到 Python 3.8.5 环境单独使用。
 - **简洁调用**：接口签名与 `pytdxdata.TdxData` 对齐，支持位置/关键字参数、字符串或枚举周期。
-- **全接口覆盖**：涵盖 `TdxData` 全部 35 个统一方法、`tdx_ddb.get_bars`（DolphinDB 本地行情与复权读取 `ddb_get_bars`）、Parquet/Arrow 远程导出、DataFrame 列计划、字段字典与 `raw` 41 命令直通。
+- **全接口覆盖**：涵盖 `TdxData` 全部 35 个统一方法、`tdx_ddb` 本地库表读取（`ddb_get_universe`、`ddb_get_bars`）、Parquet/Arrow 远程导出、DataFrame 列计划、字段字典与 `raw` 41 命令直通。
 - **结果双访问**：返回值中的对象同时支持属性访问（`bar.close`）与字典访问（`bar["close"]`），可直接传给 `pandas.DataFrame(bars)`。
 
 用法示例::
@@ -383,6 +383,20 @@ class RpcClient:
         self, market: str | None = None, full_names: bool = True
     ) -> list[RpcRecord]:
         return self.call("get_universe", market=market, full_names=full_names)
+
+    def ddb_get_universe(
+        self,
+        market: str | Sequence[str] | None = None,
+        data_types: str | Sequence[str] | None = None,
+        symbols: str | Sequence[str] | None = None,
+    ) -> list[RpcRecord]:
+        """从 DolphinDB 读取已保存标的清单（``market`` 支持 ``sh/sz/hk`` 与 ``stock/index/etf``）。"""
+        return self.call(
+            "ddb_get_universe",
+            market,
+            data_types=data_types,
+            symbols=symbols,
+        )
 
     def sync_decimal_points(self, markets: Sequence[str] = ("sh", "sz")) -> RpcRecord:
         return self.call("sync_decimal_points", list(markets))

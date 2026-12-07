@@ -2,7 +2,7 @@
 
 覆盖 pytdxdata 1.0.0 全部对外接口：
 - `TdxData` 全部 35 个统一聚合方法
-- `tdx_ddb.get_bars`（`ddb_get_bars`：从 DolphinDB 读取本地 K线并计算前/后复权）
+- `tdx_ddb.get_universe` / `tdx_ddb.get_bars`（`ddb_get_universe`、`ddb_get_bars`：从 DolphinDB 读取本地标的清单、K线并计算前/后复权）
 - `pytdxdata._native` & `pytdxdata.fields`（Rust 扩展状态与 142 字段字典）
 - `pytdxdata.frames`（Polars / Pandas 列计划转换）
 - `pytdxdata.raw.TdxSession`（41 个底层协议 Cmd 1:1 直通）
@@ -64,6 +64,7 @@ import pandas as pd
 
 from tdx_ddb import DdbConfig
 from tdx_ddb import get_bars as ddb_get_bars
+from tdx_ddb import get_universe as ddb_get_universe
 from tdx_ddb.config import parse_period as parse_ddb_period
 
 log = logging.getLogger("pytdxdata.rpc_server")
@@ -112,7 +113,7 @@ def _parse_ddb_period(value: Any) -> KlinePeriod:
     return kp
 
 
-def _serialize_ddb_bars(df: Any) -> list[dict[str, Any]]:
+def _serialize_ddb_frame(df: Any) -> list[dict[str, Any]]:
     if df is None or df.empty:
         return []
     rows: list[dict[str, Any]] = []
@@ -319,6 +320,7 @@ class TdxRpcServer:
             "field_dictionary": self._rpc_field_dictionary,
             # TdxData 全部 35 个公开方法
             "get_universe": self._rpc_get_universe,
+            "ddb_get_universe": self._rpc_ddb_get_universe,
             "sync_decimal_points": self._rpc_sync_decimal_points,
             "decimal_point_status": self._rpc_decimal_point_status,
             "get_quotes": self._rpc_get_quotes,
@@ -508,6 +510,23 @@ class TdxRpcServer:
         )
         return _encode_value(rows)
 
+    async def _rpc_ddb_get_universe(
+        self,
+        market: str | list[str] | None = None,
+        *,
+        data_types: str | list[str] | None = None,
+        symbols: str | list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        cfg = DdbConfig.from_env()
+        df = await asyncio.to_thread(
+            ddb_get_universe,
+            market,
+            data_types=data_types,
+            symbols=symbols,
+            config=cfg,
+        )
+        return _serialize_ddb_frame(df)
+
     async def _rpc_sync_decimal_points(
         self, markets: list[str] | tuple[str, ...] = ("sh", "sz")
     ) -> dict[str, int]:
@@ -596,7 +615,7 @@ class TdxRpcServer:
             round_digits=round_digits,
             config=cfg,
         )
-        return _serialize_ddb_bars(df)
+        return _serialize_ddb_frame(df)
 
     async def _rpc_get_indicators(
         self,

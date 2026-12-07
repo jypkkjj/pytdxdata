@@ -32,6 +32,7 @@ from tdx_ddb import (
     create_tables,
     format_duration,
     get_bars,
+    get_universe,
     list_period_tables,
     load_universe,
     load_xdxr,
@@ -519,6 +520,79 @@ def test_classify_universe(fake_ddb: FakeDdbSession):
     assert groups["etf"] == ["sh510010", "sz159585"]
     assert groups["other"] == ["880823", "bj920992"]
     assert len(groups["all"]) == 9
+
+
+def test_get_universe_filters_and_validation(fake_ddb: FakeDdbSession):
+    cfg = DdbConfig()
+
+    # 表未建立时返回空标准列 DataFrame
+    df_missing = get_universe(config=cfg, session=fake_ddb)
+    assert df_missing.empty
+    assert list(df_missing.columns) == list(UNIVERSE_COLUMNS)
+
+    td = FakeTdxClient(_sample_universe())
+    save_universe(["sh", "sz", "hk"], config=cfg, td=td, session=fake_ddb)
+
+    # 全量 / all 读取
+    df_all = get_universe(config=cfg, session=fake_ddb)
+    assert len(df_all) == 8
+    assert df_all["symbol"].equals(get_universe("all", config=cfg, session=fake_ddb)["symbol"])
+
+    # 按市场过滤
+    df_sh = get_universe("sh", config=cfg, session=fake_ddb)
+    assert set(df_sh["market"]) == {"sh"}
+    assert len(df_sh) == 4
+
+    # 按 data_types 过滤（支持单值、组合与 all）
+    df_stock_etf = get_universe(["sh", "sz"], data_types=["stock", "etf"], config=cfg, session=fake_ddb)
+    assert df_stock_etf["symbol"].tolist() == ["sh600000", "sh510010", "sz000001", "sz159585"]
+    df_idx = get_universe(data_types="index", config=cfg, session=fake_ddb)
+    assert df_idx["symbol"].tolist() == ["sh000001", "sh880823", "sz399001"]
+    assert len(get_universe(["sh", "sz"], data_types="all", config=cfg, session=fake_ddb)) == 7
+
+    # market 直接传 stock / index / etf，以及与市场前缀混传
+    assert get_universe("stock", config=cfg, session=fake_ddb)["symbol"].tolist() == [
+        "sh600000",
+        "sz000001",
+    ]
+    assert get_universe("index", config=cfg, session=fake_ddb)["symbol"].tolist() == [
+        "sh000001",
+        "sh880823",
+        "sz399001",
+    ]
+    assert get_universe("etf", config=cfg, session=fake_ddb)["symbol"].tolist() == [
+        "sh510010",
+        "sz159585",
+    ]
+    assert get_universe(["stock", "etf"], config=cfg, session=fake_ddb)["symbol"].tolist() == [
+        "sh600000",
+        "sh510010",
+        "sz000001",
+        "sz159585",
+    ]
+    assert get_universe(["sh", "etf"], config=cfg, session=fake_ddb)["symbol"].tolist() == ["sh510010"]
+    assert get_universe(["all", "etf"], config=cfg, session=fake_ddb)["symbol"].tolist() == [
+        "sh510010",
+        "sz159585",
+    ]
+    assert get_universe("stock", data_types="etf", config=cfg, session=fake_ddb).empty
+
+    # 按 symbols 与组合条件过滤
+    df_sym = get_universe(symbols=["sz000001", "hk00700"], config=cfg, session=fake_ddb)
+    assert set(df_sym["symbol"]) == {"sz000001", "hk00700"}
+    assert get_universe(symbols="sz000001", data_types="index", config=cfg, session=fake_ddb).empty
+
+    # 非法参数校验
+    with pytest.raises(ValueError, match="未知市场"):
+        get_universe("foo", config=cfg, session=fake_ddb)
+    with pytest.raises(ValueError, match="market 不能为空"):
+        get_universe([], config=cfg, session=fake_ddb)
+    with pytest.raises(ValueError, match="data_types"):
+        get_universe(data_types="other", config=cfg, session=fake_ddb)
+    with pytest.raises(ValueError, match="data_types"):
+        get_universe(data_types=[], config=cfg, session=fake_ddb)
+    with pytest.raises(ValueError, match="无法识别标的"):
+        get_universe(symbols="xx999", config=cfg, session=fake_ddb)
 
 
 def _dt(text: str) -> datetime:

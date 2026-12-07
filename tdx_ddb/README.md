@@ -3,7 +3,7 @@
 用于将 `pytdxdata` 获取的行情数据建库建表并保存到 DolphinDB 分布式数据库中。当前包含以下模块与能力：
 
 1. **建库建表 (`schema.py`)**
-2. **代码表同步 (`save_universe`)**
+2. **代码表同步与读取 (`save_universe` / `get_universe` / `load_universe`)**
 3. **K 线全量 / 增量同步 (`save_history_bar`)**
 4. **除权除息与股本变动同步 (`save_xdxr` / `load_xdxr`)**
 5. **本地库表前/后复权读取 (`get_bars` / `apply_xdxr_adjust`)**
@@ -41,15 +41,17 @@
 ## 2. Python 使用示例
 
 ```python
-from tdx_ddb import DdbConfig, create_tables, get_bars, save_universe, save_history_bar, save_xdxr, load_xdxr
+from tdx_ddb import DdbConfig, create_tables, get_bars, get_universe, save_universe, save_history_bar, save_xdxr, load_xdxr
 
 cfg = DdbConfig(host="192.168.50.11", port=8848, user="admin", password="123456")
 
 # 1. 初始化建表（幂等，已存在会自动跳过）
 create_tables(cfg)
 
-# 2. 下载并保存代码表（先删对应市场旧记录，再写入新记录）
+# 2. 下载并保存代码表，或直接从 DolphinDB 读取已保存清单（支持 sh/sz/hk 与 stock/index/etf）
 save_universe(["sh", "sz"], config=cfg)
+df_etf = get_universe("etf", config=cfg)
+df_sh_stock = get_universe(["sh", "stock"], config=cfg)
 
 # 3. 下载并保存 K 线：
 # 3.1 自定义代码的日线（增量：新代码自动全量，已有代码从最新日期续传）
@@ -72,7 +74,7 @@ df_hfq = get_bars(["sz000001", "sh600000"], "day", start_date="2024-01-01", adju
 df_ratio = get_bars("sz000001", "min_5", count=500, adjust="qfq", fq_mode="ratio", config=cfg)
 ```
 
-> 若在 Jupyter Notebook 异步函数内调用，可直接使用 `await async_save_universe(...)`、`await async_save_history_bar(...)` 和 `await async_save_xdxr(...)`；纯数据库读取（`get_bars`、`load_universe`、`load_xdxr`）直接同步调用即可。
+> 若在 Jupyter Notebook 异步函数内调用，可直接使用 `await async_save_universe(...)`、`await async_save_history_bar(...)` 和 `await async_save_xdxr(...)`；纯数据库读取（`get_bars`、`get_universe`、`load_universe`、`load_xdxr`）直接同步调用即可。
 
 ---
 
@@ -229,6 +231,7 @@ from tdx_ddb import (
     async_save_xdxr,
     create_tables,
     get_bars,
+    get_universe,
 )
 
 cfg = DdbConfig.from_env()
@@ -237,7 +240,8 @@ await async_save_universe(["sh", "sz"], config=cfg)
 await async_save_history_bar(["index"], ["day"], mode="all", config=cfg)
 await async_save_xdxr(["stock", "etf"], config=cfg)
 
-# 直接从 DolphinDB 读取并计算前复权 K 线（无需 await）
+# 直接从 DolphinDB 读取标的清单与前复权 K 线（无需 await）
+df_stock = get_universe("stock", config=cfg)
 df_qfq = get_bars("sz000001", "day", count=800, adjust="qfq", round_digits=2, config=cfg)
 ```
 
@@ -252,12 +256,14 @@ df_qfq = get_bars("sz000001", "day", count=800, adjust="qfq", round_digits=2, co
   ```
 - **Rust 原生扩展与缓存隔离**：容器内通过 `PYTDXDATA_NATIVE_SO=/opt/native/_core.abi3.so` 加载 Linux 版 Rust 扩展，不与宿主机 `.so` 冲突；`TDX_CACHE_DIR` 默认指向 Docker 独立命名卷 `/var/cache/pytdxdata/...`，避免与宿主机 `./tdx_cache` 发生 SQLite WAL 锁竞争。
 
-### 4.4 通过 FastAPI / RPC 远程读取 `tdx_ddb.get_bars`
+### 4.4 通过 FastAPI / RPC 远程读取 `tdx_ddb.get_universe` 与 `tdx_ddb.get_bars`
 
-[fastapi_server.py](../examples/fastapi_server.py) 与 [rpc_server.py](../examples/rpc_server.py) 已内置对 `tdx_ddb.get_bars` 的封装（服务端自动通过 `DdbConfig.from_env()` 连接 DolphinDB），客户端无需安装 `dolphindb`：
+[fastapi_server.py](../examples/fastapi_server.py) 与 [rpc_server.py](../examples/rpc_server.py) 已内置对 `tdx_ddb.get_universe` 与 `tdx_ddb.get_bars` 的封装（服务端自动通过 `DdbConfig.from_env()` 连接 DolphinDB），客户端无需安装 `dolphindb`：
 
 - **FastAPI HTTP（默认端口 `16667`）**：
   ```bash
+  curl -s "http://192.168.50.184:16667/ddb/universe?market=etf&limit=100"
+  curl -s "http://192.168.50.184:16667/ddb/universe?market=sh,stock&limit=100"
   curl -s "http://192.168.50.184:16667/ddb/bars/sz000001?period=day&count=800&adjust=qfq&round_digits=2"
   curl -s "http://192.168.50.184:16667/ddb/bars?symbols=sz000001,sh880823&period=min_5&start_date=2026-11-01"
   ```
@@ -265,5 +271,6 @@ df_qfq = get_bars("sz000001", "day", count=800, adjust="qfq", round_digits=2, co
   ```python
   from rpc_client import RpcClient
   tdx = RpcClient("192.168.50.184", 16668)
+  uni = tdx.ddb_get_universe("etf")
   bars = tdx.ddb_get_bars("sz000001", period="day", count=800, adjust="qfq", round_digits=2)
   ```

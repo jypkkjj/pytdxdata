@@ -31,6 +31,7 @@ from .universe import (
     UniverseSyncResult,
     async_save_universe,
     classify_universe,
+    get_universe,
     load_universe,
     save_universe,
 )
@@ -66,6 +67,7 @@ __all__ = [
     "ensure_xdxr_table",
     "format_duration",
     "get_bars",
+    "get_universe",
     "list_period_tables",
     "load_universe",
     "load_xdxr",

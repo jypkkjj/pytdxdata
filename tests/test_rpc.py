@@ -628,3 +628,59 @@ def test_rpc_ddb_get_bars(rpc_mods, rpc_endpoint, monkeypatch):
 
         with pytest.raises(cli_mod.RpcRemoteError, match="ValueError"):
             tdx.ddb_get_bars("xx999")
+
+
+def test_rpc_ddb_get_universe(rpc_mods, rpc_endpoint, monkeypatch):
+    import pandas as pd
+
+    srv_mod, cli_mod = rpc_mods
+    host, port = rpc_endpoint
+    captured = []
+
+    def fake_ddb_get_universe(market=None, *, data_types=None, symbols=None, **kwargs):
+        captured.append((market, data_types, symbols, kwargs))
+        if market == "foo":
+            raise ValueError("未知市场: foo")
+        return pd.DataFrame([
+            {
+                "market": "sh",
+                "code": "600000",
+                "name": "浦发银行",
+                "volunit": 100,
+                "decimal_point": 2,
+                "pre_close": 10.0,
+                "symbol": "sh600000",
+                "kind": "",
+            },
+            {
+                "market": "sz",
+                "code": "159585",
+                "name": "软件ETF富国",
+                "volunit": 100,
+                "decimal_point": 3,
+                "pre_close": float("nan"),
+                "symbol": "sz159585",
+                "kind": "",
+            },
+        ])
+
+    monkeypatch.setattr(srv_mod, "ddb_get_universe", fake_ddb_get_universe)
+
+    with cli_mod.RpcClient(host, port) as tdx:
+        assert "ddb_get_universe" in tdx.methods()
+        rows = tdx.ddb_get_universe(["sh", "sz"], data_types=["stock", "etf"])
+        assert len(rows) == 2
+        assert rows[0].symbol == "sh600000"
+        assert rows[0].name == "浦发银行"
+        assert rows[1].pre_close is None
+        assert captured[0][0] == ["sh", "sz"]
+        assert captured[0][1] == ["stock", "etf"]
+        assert captured[0][2] is None
+
+        sym_rows = tdx.ddb_get_universe(symbols="sz159585")
+        assert len(sym_rows) == 2
+        assert captured[1][0] is None
+        assert captured[1][2] == "sz159585"
+
+        with pytest.raises(cli_mod.RpcRemoteError, match="ValueError"):
+            tdx.ddb_get_universe("foo")

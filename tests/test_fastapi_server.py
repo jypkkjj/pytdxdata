@@ -403,6 +403,80 @@ def test_ddb_bars_single_and_batch(client, server_mod, monkeypatch):
     assert captured[1][1]["end_date"] == datetime.datetime.fromisoformat("2026-11-27")
 
 
+def test_ddb_universe(client, server_mod, monkeypatch):
+    import pandas as pd
+
+    captured = []
+
+    def fake_ddb_get_universe(market=None, *, data_types=None, symbols=None, **kwargs):
+        captured.append(((market, data_types, symbols), kwargs))
+        if market == "foo":
+            raise ValueError("未知市场: foo")
+        if data_types and "other" in data_types:
+            raise ValueError("不支持的 data_types='other'")
+        return pd.DataFrame([
+            {
+                "market": "sh",
+                "code": "600000",
+                "name": "浦发银行",
+                "volunit": 100,
+                "decimal_point": 2,
+                "pre_close": 10.0,
+                "symbol": "sh600000",
+                "kind": "",
+            },
+            {
+                "market": "sz",
+                "code": "000001",
+                "name": "平安银行",
+                "volunit": 100,
+                "decimal_point": 2,
+                "pre_close": 11.2,
+                "symbol": "sz000001",
+                "kind": "",
+            },
+            {
+                "market": "sz",
+                "code": "159585",
+                "name": "软件ETF富国",
+                "volunit": 100,
+                "decimal_point": 3,
+                "pre_close": float("nan"),
+                "symbol": "sz159585",
+                "kind": "",
+            },
+        ])
+
+    monkeypatch.setattr(server_mod, "ddb_get_universe", fake_ddb_get_universe)
+
+    resp = client.get("/ddb/universe?market=sh,sz&data_types=stock,etf&offset=1&limit=1")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["market"] == "sh,sz"
+    assert body["data_types"] == "stock,etf"
+    assert body["total"] == 3
+    assert body["returned"] == 1
+    assert body["items"][0]["symbol"] == "sz000001"
+    assert captured[0][0] == (["sh", "sz"], ["stock", "etf"], None)
+
+    resp_all = client.get("/ddb/universe?symbols=sz159585&limit=0")
+    assert resp_all.status_code == 200
+    assert resp_all.json()["total"] == 3
+    assert resp_all.json()["items"][2]["pre_close"] is None
+    assert captured[1][0] == ("all", None, ["sz159585"])
+
+    resp_type = client.get("/ddb/universe?market=stock,etf&limit=10")
+    assert resp_type.status_code == 200
+    assert captured[2][0] == (["stock", "etf"], None, None)
+
+    resp_single_type = client.get("/ddb/universe?market=all,etf")
+    assert resp_single_type.status_code == 200
+    assert captured[3][0] == (["all", "etf"], None, None)
+
+    assert client.get("/ddb/universe?market=foo").status_code == 400
+    assert client.get("/ddb/universe?data_types=other").status_code == 400
+
+
 def test_indicators_single_and_batch(client):
     sets = client.get('/indicators/sh600000?indicators=MACD,KDJ,MA&count=5&params={"MA":{"period":3}}').json()
     assert len(sets) == 1 and len(sets[0]["bars"]) == 5
@@ -562,6 +636,9 @@ def test_raw_endpoints(client):
     "/ddb/bars/sh600000?adjust=bad",
     "/ddb/bars/sh600000?fq_mode=bad",
     "/ddb/bars/sh600000?start_date=not-a-date",
+    "/ddb/universe?market=",
+    "/ddb/universe?data_types=",
+    "/ddb/universe?symbols=xx999",
     "/quotes?symbols=xx999",
     "/quotes?symbols=sh600000&fields=zz",
     "/minutes/xx999",

@@ -133,7 +133,9 @@ all_cmds = tdx.raw.commands()
 raw_q = tdx.raw.get_security_quotes(stocks=[(1, "600000")])
 raw_srv = tdx.raw.mac_server_info()
 
-# 13) DolphinDB 本地 K 线与复权读取（封装 tdx_ddb.get_bars，服务端通过 TDX_DDB_* 连接 DolphinDB）
+# 13) DolphinDB 本地标的清单、K 线与复权读取（封装 tdx_ddb.get_universe / get_bars，服务端通过 TDX_DDB_* 连接 DolphinDB）
+ddb_uni = tdx.ddb_get_universe("etf")                     # market 直接支持 sz/sh 与 stock/index/etf
+ddb_uni_sh_stock = tdx.ddb_get_universe(["sh", "stock"])  # 支持市场与资产类别混传
 ddb_qfq = tdx.ddb_get_bars("sz000001", period="day", count=800, adjust="qfq", round_digits=2)
 ddb_min = tdx.ddb_get_bars(
     ["sz000001", "sh880823"],
