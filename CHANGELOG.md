@@ -2,7 +2,7 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased] - 2026-12-06
+## [Unreleased] - 2026-12-07
 
 ### 功能
 
@@ -24,12 +24,13 @@
 - **`Paginator` 并发分页竞争态修复**（`src/pytdxdata/scheduler/paginator.py`）：引入 `_EofBound` 记录出现短页/空页的最小起始偏移，仅跳过严格大于该偏移的页，避免某 worker 提前撞到 EOF 后触发全局停止而丢掉低偏移页。
 - **A 股指数前缀判定补全**（`src/pytdxdata/symbols.py`）：`is_cn_index()` 补齐沪市 `999` 与深市 `395` 前缀，避免相关指数被误判为普通股票。
 - **K 线占位日期越界与标准通道偏移上限**（`src/pytdxdata/api.py`）：新增 `_bar_dt()` 与 `_filter_bars_by_range()` 跳过 `year < 1900`（如板块指数 `year=0`）占位记录避免 `ValueError: year 0 is out of range`；`_bar_total()` 对标准通道探测偏移限制 uint16 上限 `65,535`。
+- **扩展市场（港股/美股/期货）按日期查询 K 线卡死与历史偏移切片修复**（`src/pytdxdata/api.py`）：`_probe_bar()` 对 `sym.is_ex` 改为发送 EX 通道命令 `GetExInstrumentBarsCmd`（原误发 MAC `MacKlineCmd` 到 EX 连接池导致反复重试超时卡死），并跳过 `year < 1900` 占位记录；同步修正 `_bars_ex()` 在 `start > 0` 时按最新端反向偏移切片（`[max(0, len(bars) - start - count) : max(0, len(bars) - start)]`），覆盖 `hk*`/`us*`/期货历史区间二分与近期倒推场景。
 - **跨平台容器原生扩展回退加载**（`src/pytdxdata/_native.py`）：当 `pytdxdata._core` 因宿主机平台 `.so` 不兼容而导入失败时，支持从环境变量 `PYTDXDATA_NATIVE_SO` 加载指定路径的原生扩展模块。
 - **兼容旧版 `docker-compose` v1**（`docker-compose.yml`）：顶部补充 `version: "3.7"`，修复旧版 `docker-compose` 解析 `services:` 与 `${VAR:-default}` 时报 `Invalid interpolation format` 的问题。
 
 ### 测试与文档
 
-- 新增 `tests/test_tdx_ddb.py`、`tests/test_kline_date.py`、`tests/test_failover.py`、`tests/test_fastapi_server.py`、`tests/test_rpc.py` 并扩充 `tests/test_universe.py`（覆盖 `get_bars`/`apply_xdxr_adjust` 与 `Scheduler`/`sync_after_close`）。
+- 新增 `tests/test_tdx_ddb.py`、`tests/test_kline_date.py`、`tests/test_failover.py`、`tests/test_fastapi_server.py`、`tests/test_rpc.py` 并扩充 `tests/test_universe.py`、`tests/test_ex_bars_fields.py`（覆盖 `get_bars`/`apply_xdxr_adjust`、`Scheduler`/`sync_after_close` 与 EX 日期区间 K 线探测及非零偏移切片）。
 - 新增 `tdx_ddb/README.md` 与 `docker/README.md`，说明表结构、CLI、本地复权读取、每日定时调度与 Docker/JupyterLab 使用方式。
 
 ## [1.0.0] - 2026-11-27

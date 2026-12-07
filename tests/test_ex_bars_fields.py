@@ -218,3 +218,89 @@ async def test_bars_ex_unknown_multiplier_keeps_amount_zero() -> None:
     bars = await td.get_bars("shf:ZZZ2601", count=1)
     assert bars[0].amount == 0.0
     assert bars[0].position == 10.0
+
+
+@pytest.mark.asyncio
+async def test_ex_bars_date_range_probes_with_ex_command_and_backtracks() -> None:
+    """EX 标的按日期取 K 线时，_probe_bar 必须发送 GetExInstrumentBarsCmd（而非 MacKlineCmd）。"""
+    import datetime as dt
+
+    from pytdxdata.models import KlinePeriod
+
+    newest = dt.datetime.now().replace(hour=16, minute=0, second=0, microsecond=0)  # noqa: DTZ005
+    # 构造 10 个交易小时样本（从最新倒序偏移：offset 0 是 newest）
+    total_rows = [
+        _row(
+            31,
+            "00700",
+            year=when.year,
+            month=when.month,
+            day=when.day,
+            hour=when.hour,
+            minute=when.minute,
+            amount=1000.0 + i,
+            trade=100 + i,
+        )
+        for i in range(20)
+        for when in [newest - dt.timedelta(hours=i)]
+    ]
+
+    td = TdxData(cache_dir=None, pool_min=1, pool_max=2)
+    probed_cmds: list[object] = []
+
+    async def fake_execute_ex(cmd) -> object:
+        probed_cmds.append(cmd)
+        assert isinstance(cmd, GetExInstrumentBarsCmd)
+        # EX 返回区间内按时间升序
+        return list(reversed(total_rows[cmd.start:cmd.start + cmd.count]))
+
+    td._execute_ex = fake_execute_ex  # type: ignore[method-assign]
+
+    start_dt = newest - dt.timedelta(hours=5)
+    end_dt = newest - dt.timedelta(hours=2)
+    bars = await td.get_bars("hk00700", KlinePeriod.MIN_60, start_date=start_dt, end_date=end_dt)
+
+    assert len(probed_cmds) >= 3
+    assert [b.datetime for b in bars] == [newest - dt.timedelta(hours=i) for i in range(5, 1, -1)]
+
+
+@pytest.mark.asyncio
+async def test_ex_bars_nonzero_start_slices_from_newest_offset() -> None:
+    """EX offset=0 为最新端；历史二分触发 start>0 时需从最新端向老切片。"""
+    import datetime as dt
+
+    from pytdxdata.models import KlinePeriod
+
+    base = dt.datetime(2026, 10, 1, 16, 0)  # noqa: DTZ001
+    total_rows = [
+        _row(
+            31,
+            "00700",
+            year=(base - dt.timedelta(days=i)).year,
+            month=(base - dt.timedelta(days=i)).month,
+            day=(base - dt.timedelta(days=i)).day,
+            hour=16,
+            minute=0,
+            amount=1000.0 + i,
+            trade=100 + i,
+        )
+        for i in range(30)
+    ]
+
+    td = TdxData(cache_dir=None, pool_min=1, pool_max=2)
+
+    async def fake_execute_ex(cmd) -> object:
+        assert isinstance(cmd, GetExInstrumentBarsCmd)
+        return list(reversed(total_rows[cmd.start:cmd.start + cmd.count]))
+
+    td._execute_ex = fake_execute_ex  # type: ignore[method-assign]
+
+    start_dt = base - dt.timedelta(days=10)
+    end_dt = base - dt.timedelta(days=8)
+    bars = await td.get_bars("hk00700", KlinePeriod.DAY, start_date=start_dt, end_date=end_dt)
+
+    assert [b.datetime for b in bars] == [
+        base - dt.timedelta(days=10),
+        base - dt.timedelta(days=9),
+        base - dt.timedelta(days=8),
+    ]

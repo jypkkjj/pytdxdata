@@ -1298,10 +1298,31 @@ class TdxData:
         bars = unpack_payload(payload)
         return self._finish_bars(bars, sym)
 
+    @staticmethod
+    def _ex_dict_to_bar(sym: Symbol, d: dict, mult: float | None = None) -> SecurityBar:
+        """将 EX 0x23FF 单条 dict 转为统一 SecurityBar。"""
+        vol = float(d.get("trade", 0) or 0)
+        amount = float(d.get("amount", 0.0) or 0.0)
+        if amount == 0.0 and mult and vol:
+            # 期货/期权：帧内无成交额，按收盘价估算（见 ex_multiplier 模块 docstring）
+            amount = vol * float(d["close"]) * mult
+        pos = d.get("position", 0) or 0
+        return SecurityBar(
+            market=sym.market, code=sym.code,
+            year=d["year"], month=d["month"], day=d["day"],
+            hour=d.get("hour", 0), minute=d.get("minute", 0),
+            open=d["open"], high=d["high"], low=d["low"], close=d["close"],
+            vol=vol,
+            amount=amount,
+            settle=d.get("settle"),
+            # 权益类市场 position 恒 0 → None；期货/期权给真实持仓量
+            position=float(pos) if pos else None,
+        )
+
     async def _bars_ex(self, sym: Symbol, period: KlinePeriod, adj: Adjust,
                        start: int, count: int) -> list[SecurityBar]:
         """扩展市场K线（EX 0x23FF；category=周期编码，与 TDXParams 一致）。"""
-        from .protocol.commands.ex_proto import GetExInstrumentBarsCmd, _EX_AMOUNT_MARKETS
+        from .protocol.commands.ex_proto import _EX_AMOUNT_MARKETS
         cat = int(period)
         fetch_count = max(700, start + count)
         # extra 带的 @v3 是缓存 schema 标记：v3 起期货/期权回填估算 amount + position；
@@ -1319,32 +1340,17 @@ class TdxData:
             rows = await self._fetch_paginated_ex(
                 lambda s2, c2: GetExInstrumentBarsCmd(sym.market, sym.code, cat, s2, c2),
                 PageSpec(page_size=700, total=fetch_count, min_page=100))
-            bars = []
-            for d in rows:
-                vol = float(d.get("trade", 0) or 0)
-                amount = float(d.get("amount", 0.0) or 0.0)
-                if amount == 0.0 and mult and vol:
-                    # 期货/期权：帧内无成交额，按收盘价估算（见 ex_multiplier 模块 docstring）
-                    amount = vol * float(d["close"]) * mult
-                pos = d.get("position", 0) or 0
-                bars.append(SecurityBar(
-                    market=sym.market, code=sym.code,
-                    year=d["year"], month=d["month"], day=d["day"],
-                    hour=d.get("hour", 0), minute=d.get("minute", 0),
-                    open=d["open"], high=d["high"], low=d["low"], close=d["close"],
-                    vol=vol,
-                    amount=amount,
-                    settle=d.get("settle"),
-                    # 权益类市场 position 恒 0 → None；期货/期权给真实持仓量
-                    position=float(pos) if pos else None,
-                ))
-            return pack_payload(bars)
+            return pack_payload([self._ex_dict_to_bar(sym, d, mult) for d in rows])
 
         bars = self._finish_bars(unpack_payload(await self._cache.get_or_fetch(key, fetch)), sym)
-        # EX 0x23FF 按时间升序返回(老→新)：start=0 取最新 count 根
-        if count < len(bars):
-            return bars[-count:] if start == 0 else bars[start:start + count]
-        return bars
+        # EX 0x23FF 按时间升序返回(老→新)，而请求 start=0 对应最新端
+        if count <= 0:
+            return []
+        if start == 0:
+            return bars[-count:] if count < len(bars) else bars
+        end = max(0, len(bars) - start)
+        begin = max(0, end - count)
+        return bars[begin:end]
 
     @staticmethod
     def _finish_bars(bars: list[SecurityBar], sym: Symbol) -> list[SecurityBar]:
@@ -1556,19 +1562,27 @@ class TdxData:
         adj = self.default_adjust if adjust is None else adjust
         route = route_for("kline", adjust=adj, period=period)
         mk = sym.market
-        if route == "mac" or sym.is_ex:
+        if sym.is_ex:
+            cmd = GetExInstrumentBarsCmd(mk, sym.code, int(period), offset, 1)
+            run = self._execute_ex
+        elif route == "mac":
             cmd = MacKlineCmd(mk, sym.code, period, adj, offset, 1)
-            run = self._execute_ex if sym.is_ex else self._execute_mac
+            run = self._execute_mac
         else:
             cmd = (GetIndexBarsCmd(mk, sym.code, period, offset, 1)
                    if is_cn_index(mk, sym.code)
                    else GetSecurityBarsCmd(mk, sym.code, period, offset, 1))
             run = self._execute_standard
         try:
-            bars = await run(cmd)
+            raw = await run(cmd)
         except (ConnectionError, OSError, asyncio.TimeoutError):
             return None
-        return next((b for b in (bars or ()) if _bar_dt(b) is not None), None)
+        bars = [
+            self._ex_dict_to_bar(sym, d) if isinstance(d, dict) else d
+            for d in (raw or ())
+            if not isinstance(d, dict) or d.get("year", 0) >= 1900
+        ]
+        return next((b for b in bars if _bar_dt(b) is not None), None)
 
     @framed
     async def get_indicators(
