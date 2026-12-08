@@ -464,6 +464,7 @@ class RpcClient:
         end_date: Any = None,
         fq_mode: str = "tdx",
         round_digits: int | None = None,
+        normalize_vol: bool = False,
     ) -> list[RpcRecord]:
         """从服务端连接的 DolphinDB 读取本地 K线并按需计算前/后复权（封装 ``tdx_ddb.get_bars``）。"""
         return self.call(
@@ -477,7 +478,201 @@ class RpcClient:
             end_date=end_date,
             fq_mode=fq_mode,
             round_digits=round_digits,
+            normalize_vol=normalize_vol,
         )
+
+    def ddb_get_ticks(
+        self,
+        symbols: str | Sequence[str] | None = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+        normalize_vol: bool = False,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_ticks",
+            symbols,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+            normalize_vol=normalize_vol,
+        )
+
+    def ddb_get_auction(
+        self,
+        symbols: str | Sequence[str] | None = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_auction", symbols, start_date=start_date, end_date=end_date, limit=limit
+        )
+
+    def ddb_get_minutes(
+        self,
+        symbols: str | Sequence[str] | None = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 2000,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_minutes", symbols, start_date=start_date, end_date=end_date, limit=limit
+        )
+
+    def ddb_get_capital_flow(
+        self,
+        symbols: str | Sequence[str] | None = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_capital_flow", symbols, start_date=start_date, end_date=end_date, limit=limit
+        )
+
+    def ddb_get_daily_snapshot(
+        self,
+        symbols: str | Sequence[str] | None = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_daily_snapshot", symbols, start_date=start_date, end_date=end_date, limit=limit
+        )
+
+    def ddb_get_finance_snapshot(
+        self,
+        symbols: str | Sequence[str] | None = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_finance_snapshot", symbols, start_date=start_date, end_date=end_date, limit=limit
+        )
+
+    def ddb_get_financial_reports(
+        self,
+        symbols: str | Sequence[str] | None = None,
+        report_date: Any = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        parse_fields: bool = True,
+        limit: int | None = 500,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_financial_reports",
+            symbols,
+            report_date=report_date,
+            start_date=start_date,
+            end_date=end_date,
+            parse_fields=parse_fields,
+            limit=limit,
+        )
+
+    def ddb_get_industry_history(
+        self,
+        symbols: str | Sequence[str] | None = None,
+        trading_date: Any = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_industry_history",
+            symbols,
+            trading_date=trading_date,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+        )
+
+    def ddb_get_block_members(
+        self,
+        board: str | None = None,
+        category: int | None = None,
+        symbols: str | Sequence[str] | None = None,
+        trading_date: Any = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_block_members",
+            board=board,
+            category=category,
+            symbols=symbols,
+            trading_date=trading_date,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+        )
+
+    def ddb_get_boards(
+        self,
+        kind: str | None = None,
+        symbols: str | Sequence[str] | None = None,
+        trading_date: Any = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_boards",
+            kind=kind,
+            symbols=symbols,
+            trading_date=trading_date,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+        )
+
+    def ddb_get_index_members(
+        self,
+        index: str | None = None,
+        symbols: str | Sequence[str] | None = None,
+        trading_date: Any = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_index_members",
+            index=index,
+            symbols=symbols,
+            trading_date=trading_date,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+        )
+
+    def ddb_get_unusual(
+        self,
+        symbols: str | Sequence[str] | None = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_unusual", symbols, start_date=start_date, end_date=end_date, limit=limit
+        )
+
+    def ddb_get_index_trade_stats(
+        self,
+        indexes: str | Sequence[str] | None = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 2000,
+    ) -> list[RpcRecord]:
+        return self.call(
+            "ddb_get_index_trade_stats", indexes, start_date=start_date, end_date=end_date, limit=limit
+        )
+
+    def ddb_sync(self, dataset: str, **params: Any) -> RpcRecord:
+        """按需触发服务端将指定数据集落库到 DolphinDB。"""
+        return self.call("ddb_sync", dataset, params=params)
 
     def get_indicators(
         self,

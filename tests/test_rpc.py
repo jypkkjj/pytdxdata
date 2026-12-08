@@ -684,3 +684,43 @@ def test_rpc_ddb_get_universe(rpc_mods, rpc_endpoint, monkeypatch):
 
         with pytest.raises(cli_mod.RpcRemoteError, match="ValueError"):
             tdx.ddb_get_universe("foo")
+
+
+def test_rpc_ddb_extra_methods(rpc_mods, rpc_endpoint, monkeypatch):
+    import pandas as pd
+
+    srv_mod, cli_mod = rpc_mods
+    host, port = rpc_endpoint
+
+    monkeypatch.setattr(
+        srv_mod,
+        "ddb_get_financial_reports",
+        lambda *a, **kw: pd.DataFrame([
+            {
+                "symbol": "sz000001",
+                "market": 0,
+                "code": "000001",
+                "report_date": pd.Timestamp("2026-09-30"),
+                "field_count": 2,
+                "fields": [1.25, 2.5],
+            }
+        ]),
+    )
+    monkeypatch.setattr(
+        srv_mod,
+        "ddb_get_capital_flow",
+        lambda *a, **kw: pd.DataFrame([
+            {"symbol": "sz000001", "code": "000001", "main_buy": 999.0, "trading_date": pd.Timestamp("2026-12-08")}
+        ]),
+    )
+
+    with cli_mod.RpcClient(host, port) as tdx:
+        assert "ddb_get_ticks" in tdx.methods()
+        assert "ddb_sync" in tdx.methods()
+        rep = tdx.ddb_get_financial_reports("sz000001")
+        assert rep[0].report_date == "2026-09-30"
+        assert rep[0].fields == [1.25, 2.5]
+        cf = tdx.ddb_get_capital_flow("sz000001")
+        assert cf[0].main_buy == 999.0
+        with pytest.raises(cli_mod.RpcRemoteError, match="ValueError"):
+            tdx.ddb_sync("no_such_dataset")

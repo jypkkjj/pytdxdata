@@ -2,6 +2,20 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] - 2026-12-08
+
+### 功能
+
+- **DolphinDB (`tdx_ddb`) 跨市场 K 线与全量可扩展数据集持久化**：
+  - **跨市场 K 线、衍生品表与成交量单位统一**：新增 `fut_<period>` 衍生品表（`fut_day`~`fut_min_60`，保留 `settle`/`position`，通过 `init --include-futures` / `create_tables(..., include_futures=True)` 创建）；`save_history_bar` 与 `get_bars` 支持 `--markets`/`--symbols` 与 `normalize_vol=True`（港股主板/基金/港股通按 ×100 折算为股、A 股可转债按 ×10 折算为张，其余保持 1.0），扩展市场自动跳过 `xdxr` 与本地复权。
+  - **Tier 1 行情与微观结构入库/查询**（`tdx_ddb/market_data.py`）：新增 `dfs://tdx_tick`（`ticks`、`auction`）、`dfs://tdx_min`（`minutes`、`index_trade_stats`）、`dfs://tdx_day`（`capital_flow`、`daily_snapshot`、`unusual_events`）及对应的 `{async_,}save_*` / `get_*` API 与 CLI 子命令。
+  - **Tier 2 基本面与结构历史入库/查询**（`tdx_ddb/fundamentals.py`）：新增 `dfs://tdx_meta` 中的 `finance_snapshot`、`financial_reports` + `financial_files`（基于 MD5 增量对比历史 `gpcw` 并跳过 `< 512B` 空占位包）、`industry_history`、`block_members`、`boards`、`index_members` 及对应的 `{async_,}save_*` / `get_*` API 与 CLI 子命令。
+  - **每日收盘定时调度扩展**（`tdx_ddb/scheduler.py`）：`sync_after_close` 与 CLI 新增 `--extra` / `--all-extra`，并在 `tdx_ddb/README.md` 补充各数据集日增量空间占用分析与高性价比推荐组合。
+- **FastAPI 与 RPC Server 全量对接 `tdx_ddb`**（`examples/fastapi_server.py`、`examples/rpc_server.py`、`examples/rpc_client.py`）：
+  - `GET /ddb/bars`、`GET /ddb/bars/{symbol}` 与 `ddb_get_bars` 支持 `normalize_vol` 及 `fut_*` 衍生品自动路由；新增 13 类数据集对应 `GET /ddb/*`（`/ddb/ticks`、`/ddb/ticks/{symbol}`、`/ddb/auction`、`/ddb/minutes`、`/ddb/capital-flow`、`/ddb/snapshot`、`/ddb/finance`、`/ddb/financial-reports`、`/ddb/industry`、`/ddb/blocks`、`/ddb/boards`、`/ddb/index-members`、`/ddb/unusual`、`/ddb/index-trade-stats`）与 `ddb_get_*` 接口。
+  - 新增 `POST /ddb/sync/{dataset}` 与 `RpcClient.ddb_sync(dataset, **params)` 按需触发拉取与写库（复用服务长驻 `TdxData` 连接池）。
+- **测试与文档**：扩展 `tests/test_tdx_ddb.py`、`tests/test_fastapi_server.py`、`tests/test_rpc.py`（72 项离线/mock 用例全部通过），并更新 `tdx_ddb/README.md`、`examples/FASTAPI_USAGE.md`、`examples/RPC_USAGE.md`、`examples/常见问题.md`、`docker/README.md` 与 `README.md`。
+
 ## [Unreleased] - 2026-12-07
 
 ### 功能

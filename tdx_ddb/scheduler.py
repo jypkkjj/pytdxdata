@@ -12,6 +12,7 @@ from collections import namedtuple
 from collections.abc import Callable, Sequence
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 # 确保直接以 `python tdx_ddb/scheduler.py` 启动时也能导入项目根目录的 tdx_ddb
 _ROOT = Path(__file__).resolve().parents[1]
@@ -19,10 +20,64 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from tdx_ddb.config import DdbConfig
+from tdx_ddb.fundamentals import (
+    save_block_members,
+    save_boards,
+    save_finance_snapshot,
+    save_financial_reports,
+    save_index_members,
+    save_industry_history,
+)
 from tdx_ddb.history_bar import BarSyncStats, save_history_bar
+from tdx_ddb.market_data import (
+    save_auction,
+    save_capital_flow,
+    save_daily_snapshot,
+    save_index_trade_stats,
+    save_minutes,
+    save_ticks,
+    save_unusual,
+)
 from tdx_ddb.schema import create_tables
 from tdx_ddb.universe import save_universe
 from tdx_ddb.xdxr import save_xdxr
+
+DEFAULT_EXTRA_DATASETS: tuple[str, ...] = (
+    "capital_flow",
+    "daily_snapshot",
+    "finance_snapshot",
+    "financial_reports",
+    "industry_history",
+    "block_members",
+    "boards",
+    "index_members",
+    "unusual_events",
+    "minutes",
+    "auction",
+    "ticks",
+    "index_trade_stats",
+)
+
+
+def _run_extra_dataset(name: str, cfg: DdbConfig, *, prog: bool) -> Any:
+    runners: dict[str, Callable[[], Any]] = {
+        "capital_flow": lambda: save_capital_flow(data_types=("stock",), config=cfg, show_progress=prog),
+        "daily_snapshot": lambda: save_daily_snapshot(data_types=("stock",), config=cfg, show_progress=prog),
+        "finance_snapshot": lambda: save_finance_snapshot(data_types=("stock",), config=cfg, show_progress=prog),
+        "financial_reports": lambda: save_financial_reports(config=cfg, show_progress=prog),
+        "industry_history": lambda: save_industry_history(config=cfg),
+        "block_members": lambda: save_block_members(config=cfg),
+        "boards": lambda: save_boards(config=cfg),
+        "index_members": lambda: save_index_members(config=cfg),
+        "unusual_events": lambda: save_unusual(config=cfg),
+        "minutes": lambda: save_minutes(data_types=("stock", "index", "etf"), config=cfg, show_progress=prog),
+        "auction": lambda: save_auction(data_types=("stock",), config=cfg, show_progress=prog),
+        "ticks": lambda: save_ticks(data_types=("stock",), config=cfg, show_progress=prog),
+        "index_trade_stats": lambda: save_index_trade_stats(config=cfg),
+    }
+    if name not in runners:
+        raise ValueError(f"未知扩展同步数据集: {name!r}，可选: {', '.join(DEFAULT_EXTRA_DATASETS)}")
+    return runners[name]()
 
 log = logging.getLogger("tdx_ddb.scheduler")
 
@@ -124,9 +179,10 @@ def sync_after_close(
     periods: Sequence[str] = ("day", "min_1", "min_5", "min_15", "min_30"),
     include_xdxr: bool = True,
     xdxr_types: Sequence[str] = ("stock", "etf"),
+    extra_datasets: Sequence[str] = (),
     show_progress: bool | None = None,
 ) -> dict[str, BarSyncStats]:
-    """执行一次收盘后增量同步：代码表 + K 线（增量）+ 除权除息（save_xdxr）。"""
+    """执行一次收盘后增量同步：代码表 + K 线（增量）+ 除权除息 + 可选扩展数据集。"""
     cfg = config or DdbConfig.from_env()
     prog = sys.stderr.isatty() if show_progress is None else bool(show_progress)
 
@@ -165,6 +221,20 @@ def sync_after_close(
             xd_st.elapsed_seconds,
         )
 
+    for ds in extra_datasets:
+        try:
+            ex_st = _run_extra_dataset(ds, cfg, prog=prog)
+            log.info(
+                "[%s] 目标=%d, 写入=%d 行, 失败=%d (耗时 %.2fs)",
+                ex_st.dataset,
+                ex_st.target_count,
+                ex_st.rows_written,
+                len(ex_st.failed_items),
+                ex_st.elapsed_seconds,
+            )
+        except Exception:
+            log.exception("扩展数据集 %s 同步失败（已隔离，继续后续任务）", ds)
+
     return stats
 
 
@@ -192,6 +262,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="仅立即执行一次同步后退出（适用于系统 cron）",
     )
     parser.add_argument("--skip-xdxr", action="store_true", help="跳过除权除息 xdxr 同步")
+    parser.add_argument(
+        "--extra",
+        nargs="+",
+        default=[],
+        choices=list(DEFAULT_EXTRA_DATASETS),
+        help="额外每日同步的扩展数据集（如 capital_flow daily_snapshot finance_snapshot financial_reports）",
+    )
+    parser.add_argument(
+        "--all-extra",
+        action="store_true",
+        help="同步全部扩展数据集（资金流/快照/财务/专业财报/行业/板块/指数成分/异动/分时/竞价/逐笔/指数统计）",
+    )
     parser.add_argument("--host", default=None, help="DolphinDB host")
     parser.add_argument("--port", type=int, default=None, help="DolphinDB port")
     parser.add_argument("--user", default=None, help="DolphinDB user")
@@ -218,16 +300,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg.password = args.password
 
     include_xdxr = not args.skip_xdxr
+    extra_datasets = list(DEFAULT_EXTRA_DATASETS) if args.all_extra else list(args.extra)
     if args.once:
-        sync_after_close(cfg, include_xdxr=include_xdxr)
+        sync_after_close(cfg, include_xdxr=include_xdxr, extra_datasets=extra_datasets)
         return 0
 
     if not args.no_run_on_start:
-        sync_after_close(cfg, include_xdxr=include_xdxr)
+        sync_after_close(cfg, include_xdxr=include_xdxr, extra_datasets=extra_datasets)
 
     go = Scheduler()
     go.addJob(
-        lambda: sync_after_close(cfg, include_xdxr=include_xdxr),
+        lambda: sync_after_close(
+            cfg, include_xdxr=include_xdxr, extra_datasets=extra_datasets
+        ),
         set(args.days),
         args.time,
     )

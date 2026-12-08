@@ -100,20 +100,20 @@ class FakeDdbSession:
                 self.tables[(db_path, tbl)] = pd.DataFrame()
             return None
 
-        # delete from pt [where <col> in [...]]
+        # delete from pt [where ...]
         del_m = re.search(
-            r'loadTable\("([^"]+)",\s*"([^"]+)"\);\s*delete from pt(?:\s+where (\w+) in \[([^\]]*)\])?',
-            script,
+            r'loadTable\("([^"]+)",\s*"([^"]+)"\);\s*delete from pt(?:\s+where (.+))?$',
+            script.strip(),
         )
         if del_m:
             key = (del_m.group(1), del_m.group(2))
             df = self.tables.get(key, pd.DataFrame())
-            if del_m.group(3) is None:
+            where_part = del_m.group(3)
+            if where_part is None:
                 self.tables[key] = df.iloc[0:0].copy()
             elif not df.empty:
-                col = del_m.group(3)
-                targets = re.findall(r'"([^"]*)"', del_m.group(4))
-                self.tables[key] = df[~df[col].isin(targets)].reset_index(drop=True)
+                matched = self._apply_where(df, where_part)
+                self.tables[key] = df.drop(index=matched.index).reset_index(drop=True)
             return None
 
         # select max(col) as last_dt from loadTable("...", "...") group by symbol
@@ -144,19 +144,20 @@ class FakeDdbSession:
                 return pd.DataFrame({"symbol": pd.Series(dtype="object"), "first_date": pd.Series(dtype="datetime64[ns]")})
             return out.groupby("symbol", as_index=False)[col].min().rename(columns={col: "first_date"})
 
-        # select * or cols from loadTable("...", "...") [where ...] [context by ...] [order by ...]
+        # select * or cols from loadTable("...", "...") [where ...] [context by ...] [order by ...] [limit N]
         sel_m = re.search(
-            r'select (\*|[\w,\s]+) from loadTable\("([^"]+)",\s*"([^"]+)"\)(?:\s+where (.+?))?(?:\s+context by symbol csort (\w+) desc limit (\d+))?(?:\s+order by .+)?$',
+            r'select (\*|[\w,\s]+) from loadTable\("([^"]+)",\s*"([^"]+)"\)(?:\s+where (.+?))?(?:\s+context by symbol csort (\w+) desc limit (\d+))?(?:\s+order by .+?)?(?:\s+limit (\d+))?$',
             script.strip(),
         )
         if sel_m:
-            cols_part, dbp, tbl, where_part, csort_col, limit_n = (
+            cols_part, dbp, tbl, where_part, csort_col, csort_limit, tail_limit = (
                 sel_m.group(1).strip(),
                 sel_m.group(2),
                 sel_m.group(3),
                 sel_m.group(4),
                 sel_m.group(5),
                 sel_m.group(6),
+                sel_m.group(7),
             )
             df = self.tables.get((dbp, tbl), pd.DataFrame())
             if df.empty:
@@ -165,13 +166,15 @@ class FakeDdbSession:
             if cols_part != "*":
                 want_cols = [c.strip() for c in cols_part.split(",")]
                 out = out[want_cols].copy()
-            if csort_col and limit_n and not out.empty:
-                lim = int(limit_n)
+            if csort_col and csort_limit and not out.empty:
+                lim = int(csort_limit)
                 parts = [
                     grp.sort_values(csort_col, ascending=False).head(lim)
                     for _, grp in out.groupby("symbol", sort=False)
                 ]
                 out = pd.concat(parts, ignore_index=True) if parts else out.iloc[0:0].copy()
+            elif tail_limit and not out.empty:
+                out = out.head(int(tail_limit))
             return out.reset_index(drop=True)
 
         return None
@@ -194,13 +197,29 @@ class FakeDdbSession:
                     out = out[out[col].isin(nums)]
                 continue
             cmp_m = re.match(
-                r"(date|trading_date|datetime)\s*(>=|<=)\s*(\d{4}\.\d{2}\.\d{2}(?:T\d{2}:\d{2}:\d{2})?)",
+                r"(date|trading_date|report_date|datetime)\s*(>=|<=|=)\s*(\d{4}\.\d{2}\.\d{2}(?:T\d{2}:\d{2}:\d{2})?)",
                 clause,
             )
             if cmp_m:
                 col, op, val = cmp_m.group(1), cmp_m.group(2), cmp_m.group(3)
                 ts = pd.Timestamp(val.replace(".", "-", 2).replace("T", " "))
-                out = out[out[col] >= ts] if op == ">=" else out[out[col] <= ts]
+                if op == ">=":
+                    out = out[out[col] >= ts]
+                elif op == "<=":
+                    out = out[out[col] <= ts]
+                else:
+                    out = out[out[col] == ts]
+                continue
+            eq_str_m = re.match(r'(\w+)\s*=\s*"([^"]*)"', clause)
+            if eq_str_m:
+                col, val = eq_str_m.group(1), eq_str_m.group(2)
+                out = out[out[col] == val]
+                continue
+            eq_int_m = re.match(r"(\w+)\s*=\s*(-?\d+)", clause)
+            if eq_int_m:
+                col, val = eq_int_m.group(1), int(eq_int_m.group(2))
+                out = out[out[col] == val]
+                continue
         return out
 
 
@@ -1082,3 +1101,224 @@ def test_sync_after_close_orchestrates_universe_bars_and_xdxr(monkeypatch: pytes
         ("bars", (["stock", "index", "etf"], ["day", "min_1", "min_5", "min_15", "min_30"], "incremental")),
         ("xdxr", ["stock", "etf"]),
     ]
+
+
+def test_create_tables_with_futures_and_extra(fake_ddb: FakeDdbSession):
+    cfg = DdbConfig()
+    res = create_tables(cfg, include_futures=True, include_extra=True)
+    assert "dfs://tdx_day/fut_day" in res and res["dfs://tdx_day/fut_day"] is True
+    assert "dfs://tdx_min/fut_min_1" in res and res["dfs://tdx_min/fut_min_1"] is True
+    assert "dfs://tdx_tick/ticks" in res and res["dfs://tdx_tick/ticks"] is True
+    assert "dfs://tdx_meta/financial_reports" in res
+
+
+def test_cross_market_bars_futures_settle_position_and_hk_vol_unit(fake_ddb: FakeDdbSession):
+    """解决坑点 4：港股主板 vol 单位与期货 settle/position 单独建表并支持混合读取。"""
+    from pytdxdata.models import KlinePeriod
+    from tdx_ddb import save_history_bar
+
+    class _FakeCrossMarketTd:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def get_bars(self, symbols, period=KlinePeriod.DAY, **kw):
+            sym = symbols if isinstance(symbols, str) else symbols[0]
+            if sym == "hk00700":
+                return [
+                    SecurityBar(
+                        market=31, code="00700", open=340.0, high=345.0, low=338.0, close=342.0,
+                        vol=100.0, amount=3_420_000.0, year=2026, month=12, day=8, symbol="hk00700",
+                    )
+                ]
+            if sym == "cffex:IFL0":
+                return [
+                    SecurityBar(
+                        market=47, code="IFL0", open=3960.0, high=3990.0, low=3950.0, close=3974.0,
+                        vol=500.0, amount=0.0, year=2026, month=12, day=8,
+                        symbol="cffex:IFL0", settle=3970.5, position=138000.0,
+                    )
+                ]
+            return []
+
+    cfg = DdbConfig()
+    stats = save_history_bar(
+        periods=["day"],
+        symbols=["hk00700", "cffex:IFL0"],
+        td=_FakeCrossMarketTd(),
+        config=cfg,
+        show_progress=False,
+    )
+    assert stats["day"].rows_written == 1
+    assert stats["fut_day"].rows_written == 1
+
+    # 默认读取（raw vol=100 手）
+    raw_df = get_bars(["hk00700", "cffex:IFL0"], "day", config=cfg)
+    assert list(raw_df["symbol"]) == ["hk00700", "cffex:IFL0"]
+    assert raw_df.loc[raw_df["symbol"] == "hk00700", "vol"].iloc[0] == 100.0
+    assert raw_df.loc[raw_df["symbol"] == "cffex:IFL0", "settle"].iloc[0] == 3970.5
+    assert raw_df.loc[raw_df["symbol"] == "cffex:IFL0", "position"].iloc[0] == 138000.0
+
+    # 统一换算为股（hk00700 100 手 -> 10000 股）
+    norm_df = get_bars(["hk00700", "cffex:IFL0"], "day", normalize_vol=True, config=cfg)
+    assert norm_df.loc[norm_df["symbol"] == "hk00700", "vol"].iloc[0] == 10000.0
+    assert norm_df.loc[norm_df["symbol"] == "cffex:IFL0", "vol"].iloc[0] == 500.0
+
+
+def test_extra_datasets_roundtrip_and_idempotency(fake_ddb: FakeDdbSession):
+    """验证建议 1、2 全部新增表存盘、读取与幂等重刷。"""
+    from pytdxdata.models import (
+        AuctionItem,
+        BoardInfo,
+        CapitalFlow,
+        FinanceRecord,
+        FinancialFileInfo,
+        FinancialRecord,
+        IndexTradeStats,
+        IndustryInfo,
+        MinuteBar,
+        MinuteTradeStat,
+        ServerInfo,
+        SymbolSnapshot,
+        TdxBlock,
+        TransactionRecord,
+        UnusualItem,
+    )
+    from tdx_ddb import (
+        get_auction,
+        get_block_members,
+        get_boards,
+        get_capital_flow,
+        get_daily_snapshot,
+        get_finance_snapshot,
+        get_financial_reports,
+        get_index_members,
+        get_index_trade_stats,
+        get_industry_history,
+        get_minutes,
+        get_ticks,
+        get_unusual,
+        save_auction,
+        save_block_members,
+        save_boards,
+        save_capital_flow,
+        save_daily_snapshot,
+        save_finance_snapshot,
+        save_financial_reports,
+        save_index_members,
+        save_index_trade_stats,
+        save_industry_history,
+        save_minutes,
+        save_ticks,
+        save_unusual,
+    )
+
+    class _FakeAllExtraTd:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def get_server_info(self):
+            return ServerInfo(date=20261208, last_trade_date=20261207, sessions=[])
+
+        async def get_ticks(self, sym, **kw):
+            return [
+                TransactionRecord(market=0, code="000001", time="09:30:01", price=12.1, vol=50, trade_count=3, bs_flag=1, symbol="sz000001"),
+                TransactionRecord(market=0, code="000001", time="09:30:01", price=12.2, vol=30, trade_count=2, bs_flag=0, symbol="sz000001"),
+            ]
+
+        async def get_auction(self, syms):
+            return [AuctionItem(time="09:25:00", price=12.15, matched=1000, unmatched=200, symbol="sz000001")]
+
+        async def get_minutes(self, syms, **kw):
+            return [MinuteBar(price=12.15, vol=100.0, avg_price=12.14, hour=9, minute=31, symbol="sz000001", market=0, code="000001", date=20261208)]
+
+        async def get_capital_flow(self, syms):
+            return [CapitalFlow(market=0, code="000001", main_buy=1e7, main_sell=8e6, retail_buy=5e6, retail_sell=6e6, buy5=3e6, sell5=2e6, big5=2e6, mid5=1e6, symbol="sz000001")]
+
+        async def get_snapshot(self, syms):
+            return [SymbolSnapshot(market=0, code="000001", name="平安银行", date=20261208, time=150000, activity=10, pre_close=12.1, open=12.12, high=12.25, low=12.02, close=12.18, vol=1000.0, amount=12180.0, turnover=1.25, avg_price=12.18, symbol="sz000001")]
+
+        async def get_unusual(self, **kw):
+            return [UnusualItem(market=0, code="000001", name="平安银行", type=1, desc="大笔买入", value=500.0, time="09:35:00", symbol="sz000001")]
+
+        async def get_index_trade_stats(self, idx, **kw):
+            return IndexTradeStats(
+                index="sh000300", date=20261208, member_count=300, active_members=298, trade_count_members=298,
+                minutes=[MinuteTradeStat(time="09:31", volume=1000.0, trade_count=500, amount=1e7)],
+            )
+
+        async def get_finance(self, syms):
+            return [FinanceRecord(market=0, code="000001", liutong_guben=100000.0, zong_guben=120000.0, updated_date=20261201, ipo_date=19910403, jing_lirun=50000.0, symbol="sz000001")]
+
+        async def get_financial_file_infos(self):
+            return [FinancialFileInfo(filename="gpcw20260930.zip", hash="abc123", filesize=1024)]
+
+        async def get_financial_records_parsed(self, fn):
+            return [FinancialRecord(code="000001", market=0, report_date=20260930, fields=[1.25, 2.5])]
+
+        async def get_industry_map(self):
+            return {"000001": IndustryInfo(code="000001", tdx_industry="T01", sw_industry="S01")}
+
+        async def get_block_parsed(self, fn):
+            return [TdxBlock(name="银行", category=0, count=1, codes=["000001"])]
+
+        async def get_boards(self, kind="industry", count=10000):
+            return [BoardInfo(market=1, code="880471", name="银行", price=1000.0, rise_speed=0.5, pre_close=995.0, symbol="sh880471")]
+
+        async def get_index_members(self, idx):
+            return [
+                type("Q", (), {"market": 0, "code": "000001", "name": "平安银行", "price": 12.18, "pre_close": 12.19, "symbol": "sz000001"})()
+            ]
+
+    cfg = DdbConfig()
+    td = _FakeAllExtraTd()
+
+    # 同秒 2 条 tick 均应保留，且重复刷盘不会翻倍
+    save_ticks(symbols=["sz000001"], date="2026-12-08", td=td, config=cfg, show_progress=False)
+    save_ticks(symbols=["sz000001"], date="2026-12-08", td=td, config=cfg, show_progress=False)
+    assert len(get_ticks("sz000001", config=cfg)) == 2
+
+    save_auction(symbols=["sz000001"], date="2026-12-08", td=td, config=cfg, show_progress=False)
+    assert len(get_auction("sz000001", config=cfg)) == 1
+
+    save_minutes(symbols=["sz000001"], date="2026-12-08", td=td, config=cfg, show_progress=False)
+    assert get_minutes("sz000001", config=cfg)["avg_price"].iloc[0] == 12.14
+
+    save_capital_flow(symbols=["sz000001"], date="2026-12-08", td=td, config=cfg, show_progress=False)
+    assert get_capital_flow("sz000001", config=cfg)["main_buy"].iloc[0] == 1e7
+
+    save_daily_snapshot(symbols=["sz000001"], date="2026-12-08", td=td, config=cfg, show_progress=False)
+    assert get_daily_snapshot("sz000001", config=cfg)["turnover"].iloc[0] == 1.25
+
+    save_unusual(date="2026-12-08", td=td, config=cfg)
+    assert len(get_unusual("sz000001", config=cfg)) == 1
+
+    save_index_trade_stats(["sh000300"], date="2026-12-08", td=td, config=cfg)
+    assert get_index_trade_stats("sh000300", config=cfg)["trade_count"].iloc[0] == 500
+
+    save_finance_snapshot(symbols=["sz000001"], date="2026-12-08", td=td, config=cfg, show_progress=False)
+    assert get_finance_snapshot("sz000001", config=cfg)["liutong_guben"].iloc[0] == 100000.0
+
+    # 专业财报 MD5 幂等跳过验证
+    st1 = save_financial_reports(td=td, config=cfg, show_progress=False)
+    st2 = save_financial_reports(td=td, config=cfg, show_progress=False)
+    assert st1.rows_written == 1 and st2.target_count == 0
+    rep_df = get_financial_reports("sz000001", config=cfg)
+    assert rep_df["fields"].iloc[0] == [1.25, 2.5]
+
+    save_industry_history(date="2026-12-08", td=td, config=cfg)
+    assert get_industry_history("sz000001", trading_date="2026-12-08", config=cfg)["sw_industry"].iloc[0] == "S01"
+
+    save_block_members(["block_zs.dat"], date="2026-12-08", td=td, config=cfg)
+    assert get_block_members(board="银行", trading_date="2026-12-08", config=cfg)["symbol"].iloc[0] == "sz000001"
+
+    save_boards(["industry"], date="2026-12-08", td=td, config=cfg)
+    assert get_boards("industry", trading_date="2026-12-08", config=cfg)["name"].iloc[0] == "银行"
+
+    save_index_members(["sh000300"], date="2026-12-08", td=td, config=cfg)
+    assert get_index_members("sh000300", trading_date="2026-12-08", config=cfg)["symbol"].iloc[0] == "sz000001"

@@ -61,9 +61,40 @@ if str(_ROOT) not in sys.path:
 
 import pandas as pd
 
-from tdx_ddb import DdbConfig
+from tdx_ddb import (
+    DdbConfig,
+    async_save_auction,
+    async_save_block_members,
+    async_save_boards,
+    async_save_capital_flow,
+    async_save_daily_snapshot,
+    async_save_finance_snapshot,
+    async_save_financial_reports,
+    async_save_history_bar,
+    async_save_index_members,
+    async_save_index_trade_stats,
+    async_save_industry_history,
+    async_save_minutes,
+    async_save_ticks,
+    async_save_universe,
+    async_save_unusual,
+    async_save_xdxr,
+)
+from tdx_ddb import get_auction as ddb_get_auction
 from tdx_ddb import get_bars as ddb_get_bars
+from tdx_ddb import get_block_members as ddb_get_block_members
+from tdx_ddb import get_boards as ddb_get_boards
+from tdx_ddb import get_capital_flow as ddb_get_capital_flow
+from tdx_ddb import get_daily_snapshot as ddb_get_daily_snapshot
+from tdx_ddb import get_finance_snapshot as ddb_get_finance_snapshot
+from tdx_ddb import get_financial_reports as ddb_get_financial_reports
+from tdx_ddb import get_index_members as ddb_get_index_members
+from tdx_ddb import get_index_trade_stats as ddb_get_index_trade_stats
+from tdx_ddb import get_industry_history as ddb_get_industry_history
+from tdx_ddb import get_minutes as ddb_get_minutes
+from tdx_ddb import get_ticks as ddb_get_ticks
 from tdx_ddb import get_universe as ddb_get_universe
+from tdx_ddb import get_unusual as ddb_get_unusual
 from tdx_ddb.config import parse_period as parse_ddb_period
 
 # CLI 同款周期别名 -> KlinePeriod（含 YEAR_ALT）
@@ -281,10 +312,12 @@ def _serialize_ddb_frame(df: Any) -> list[dict[str, Any]]:
     for rec in df.to_dict(orient="records"):
         item: dict[str, Any] = {}
         for k, v in rec.items():
-            if v is None or pd.isna(v):
+            if isinstance(v, (list, dict)):
+                item[k] = v
+            elif v is None or pd.isna(v):
                 item[k] = None
             elif hasattr(v, "strftime"):
-                fmt = "%Y-%m-%d" if k == "trading_date" else "%Y-%m-%d %H:%M:%S"
+                fmt = "%Y-%m-%d" if k in ("trading_date", "report_date", "date") else "%Y-%m-%d %H:%M:%S"
                 item[k] = v.strftime(fmt)
             else:
                 val = v.item() if hasattr(v, "item") else v
@@ -578,6 +611,7 @@ async def _query_ddb_bars(
     end_date: str | None,
     fq_mode: str,
     round_digits: int | None,
+    normalize_vol: bool = False,
 ) -> list[dict[str, Any]]:
     kp = _ddb_period(period)
     adj = _adjust(adjust)
@@ -596,14 +630,21 @@ async def _query_ddb_bars(
         end_date=e_dt,
         fq_mode=mode,  # type: ignore[arg-type]
         round_digits=round_digits,
+        normalize_vol=normalize_vol,
         config=cfg,
     )
     return _serialize_ddb_frame(df)
 
 
-@app.get("/ddb/bars", summary="批量读取 DolphinDB 本地 K线（支持本地前/后复权）")
+async def _run_ddb_read(fn: Any, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+    cfg = DdbConfig.from_env()
+    df = await asyncio.to_thread(fn, *args, config=cfg, **kwargs)
+    return _serialize_ddb_frame(df)
+
+
+@app.get("/ddb/bars", summary="批量读取 DolphinDB 本地 K线（支持本地前/后复权、港美股及期货）")
 async def ddb_bars_batch(
-    symbols: str = Query(..., description="逗号分隔，如 sz000001,sh600000"),
+    symbols: str = Query(..., description="逗号分隔，如 sz000001,sh600000,hk00700,cffex:IFL0"),
     period: str = Query("day", description="day/min1/min5/min30 等（兼容 min_1/min_5 等写法）"),
     start: int = Query(0, ge=0, description="起始偏移（未传日期区间且 count 指定时从最新倒数）"),
     count: int | None = Query(None, ge=0, description="返回条数；不传且无日期区间时返回全部历史"),
@@ -612,6 +653,7 @@ async def ddb_bars_batch(
     end_date: str | None = Query(None, description="结束日期/时间（YYYYMMDD / YYYY-MM-DD / ISO8601）"),
     fq_mode: str = Query("tdx", description="复权算法：tdx(通达信精确递推) / ratio(等比复权因子)"),
     round_digits: int | None = Query(None, ge=0, le=8, description="价格小数位四舍五入位数"),
+    normalize_vol: bool = Query(False, description="是否将港股主板(手)/转债(手) vol 统一折算为股/张"),
 ):
     symbol_list = _split_symbols(symbols)
     rows = await _query_ddb_bars(
@@ -624,11 +666,12 @@ async def ddb_bars_batch(
         end_date=end_date,
         fq_mode=fq_mode,
         round_digits=round_digits,
+        normalize_vol=normalize_vol,
     )
     return jsonable_encoder(rows)
 
 
-@app.get("/ddb/bars/{symbol}", summary="单标的读取 DolphinDB 本地 K线（支持本地前/后复权）")
+@app.get("/ddb/bars/{symbol}", summary="单标的读取 DolphinDB 本地 K线（支持本地前/后复权、港美股及期货）")
 async def ddb_bars(
     symbol: str,
     period: str = Query("day", description="day/min1/min5/min30 等（兼容 min_1/min_5 等写法）"),
@@ -639,6 +682,7 @@ async def ddb_bars(
     end_date: str | None = Query(None, description="结束日期/时间（YYYYMMDD / YYYY-MM-DD / ISO8601）"),
     fq_mode: str = Query("tdx", description="复权算法：tdx(通达信精确递推) / ratio(等比复权因子)"),
     round_digits: int | None = Query(None, ge=0, le=8, description="价格小数位四舍五入位数"),
+    normalize_vol: bool = Query(False, description="是否将港股主板(手)/转债(手) vol 统一折算为股/张"),
 ):
     _check_symbol(symbol)
     rows = await _query_ddb_bars(
@@ -651,8 +695,268 @@ async def ddb_bars(
         end_date=end_date,
         fq_mode=fq_mode,
         round_digits=round_digits,
+        normalize_vol=normalize_vol,
     )
     return jsonable_encoder(rows)
+
+
+@app.get("/ddb/ticks", summary="读取 DolphinDB 逐笔成交")
+async def ddb_ticks(
+    symbols: str | None = Query(None, description="可选逗号分隔标的代码"),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    limit: int = Query(1000, ge=0, le=50000),
+    normalize_vol: bool = Query(False),
+):
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    rows = await _run_ddb_read(
+        ddb_get_ticks, sym_list, start_date=start_date, end_date=end_date,
+        limit=limit or None, normalize_vol=normalize_vol,
+    )
+    return jsonable_encoder(rows)
+
+
+@app.get("/ddb/ticks/{symbol}", summary="单标的读取 DolphinDB 逐笔成交")
+async def ddb_ticks_one(
+    symbol: str,
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    limit: int = Query(1000, ge=0, le=50000),
+    normalize_vol: bool = Query(False),
+):
+    _check_symbol(symbol)
+    rows = await _run_ddb_read(
+        ddb_get_ticks, symbol, start_date=start_date, end_date=end_date,
+        limit=limit or None, normalize_vol=normalize_vol,
+    )
+    return jsonable_encoder(rows)
+
+
+@app.get("/ddb/auction", summary="读取 DolphinDB 集合竞价明细")
+async def ddb_auction(
+    symbols: str | None = Query(None),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    limit: int = Query(1000, ge=0, le=50000),
+):
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    return jsonable_encoder(
+        await _run_ddb_read(ddb_get_auction, sym_list, start_date=start_date, end_date=end_date, limit=limit or None)
+    )
+
+
+@app.get("/ddb/minutes", summary="读取 DolphinDB 分时走势")
+async def ddb_minutes(
+    symbols: str | None = Query(None),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    limit: int = Query(2000, ge=0, le=50000),
+):
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    return jsonable_encoder(
+        await _run_ddb_read(ddb_get_minutes, sym_list, start_date=start_date, end_date=end_date, limit=limit or None)
+    )
+
+
+@app.get("/ddb/capital-flow", summary="读取 DolphinDB 资金流向历史")
+async def ddb_capital_flow(
+    symbols: str | None = Query(None),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    limit: int = Query(1000, ge=0, le=50000),
+):
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    return jsonable_encoder(
+        await _run_ddb_read(ddb_get_capital_flow, sym_list, start_date=start_date, end_date=end_date, limit=limit or None)
+    )
+
+
+@app.get("/ddb/snapshot", summary="读取 DolphinDB 个股特征快照历史（含换手率）")
+async def ddb_snapshot(
+    symbols: str | None = Query(None),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    limit: int = Query(1000, ge=0, le=50000),
+):
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    return jsonable_encoder(
+        await _run_ddb_read(ddb_get_daily_snapshot, sym_list, start_date=start_date, end_date=end_date, limit=limit or None)
+    )
+
+
+@app.get("/ddb/finance", summary="读取 DolphinDB 财务快照历史")
+async def ddb_finance(
+    symbols: str | None = Query(None),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    limit: int = Query(1000, ge=0, le=50000),
+):
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    return jsonable_encoder(
+        await _run_ddb_read(ddb_get_finance_snapshot, sym_list, start_date=start_date, end_date=end_date, limit=limit or None)
+    )
+
+
+@app.get("/ddb/financial-reports", summary="读取 DolphinDB 专业历史财报 (gpcw)")
+async def ddb_financial_reports(
+    symbols: str | None = Query(None),
+    report_date: str | None = Query(None, description="报告期 YYYY-MM-DD / YYYYMMDD"),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    parse_fields: bool = Query(True),
+    limit: int = Query(500, ge=0, le=10000),
+):
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    return jsonable_encoder(
+        await _run_ddb_read(
+            ddb_get_financial_reports,
+            sym_list,
+            report_date=report_date,
+            start_date=start_date,
+            end_date=end_date,
+            parse_fields=parse_fields,
+            limit=limit or None,
+        )
+    )
+
+
+@app.get("/ddb/industry", summary="读取 DolphinDB 行业分类历史映射")
+async def ddb_industry(
+    symbols: str | None = Query(None),
+    trading_date: str | None = Query(None),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    limit: int = Query(1000, ge=0, le=50000),
+):
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    return jsonable_encoder(
+        await _run_ddb_read(
+            ddb_get_industry_history, sym_list, trading_date=trading_date,
+            start_date=start_date, end_date=end_date, limit=limit or None,
+        )
+    )
+
+
+@app.get("/ddb/blocks", summary="读取 DolphinDB 板块成分历史快照")
+async def ddb_blocks(
+    board: str | None = Query(None, description="板块名称，如 白酒"),
+    category: int | None = Query(None, description="0=行业 1=地域 2=概念 3=风格"),
+    symbols: str | None = Query(None),
+    trading_date: str | None = Query(None),
+    limit: int = Query(1000, ge=0, le=50000),
+):
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    return jsonable_encoder(
+        await _run_ddb_read(
+            ddb_get_block_members, board=board, category=category, symbols=sym_list,
+            trading_date=trading_date, limit=limit or None,
+        )
+    )
+
+
+@app.get("/ddb/boards", summary="读取 DolphinDB 板块行情历史快照")
+async def ddb_boards(
+    kind: str = Query("all", description="all/industry/concept/style"),
+    symbols: str | None = Query(None),
+    trading_date: str | None = Query(None),
+    limit: int = Query(1000, ge=0, le=50000),
+):
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    return jsonable_encoder(
+        await _run_ddb_read(
+            ddb_get_boards, kind=kind, symbols=sym_list,
+            trading_date=trading_date, limit=limit or None,
+        )
+    )
+
+
+@app.get("/ddb/index-members", summary="读取 DolphinDB 指数成分历史清单")
+async def ddb_index_members(
+    index: str | None = Query(None, description="如 sh000300 / 000300"),
+    symbols: str | None = Query(None),
+    trading_date: str | None = Query(None),
+    limit: int = Query(1000, ge=0, le=50000),
+):
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    return jsonable_encoder(
+        await _run_ddb_read(
+            ddb_get_index_members, index=index, symbols=sym_list,
+            trading_date=trading_date, limit=limit or None,
+        )
+    )
+
+
+@app.get("/ddb/unusual", summary="读取 DolphinDB 市场异动事件")
+async def ddb_unusual(
+    symbols: str | None = Query(None),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    limit: int = Query(1000, ge=0, le=50000),
+):
+    sym_list = _split_symbols(symbols) if symbols is not None else None
+    return jsonable_encoder(
+        await _run_ddb_read(
+            ddb_get_unusual, sym_list, start_date=start_date, end_date=end_date, limit=limit or None
+        )
+    )
+
+
+@app.get("/ddb/index-trade-stats", summary="读取 DolphinDB 指数成分分钟笔数汇总")
+async def ddb_index_trade_stats(
+    index: str | None = Query(None, description="逗号分隔指数代码，如 sh000300,sh000016"),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    limit: int = Query(2000, ge=0, le=50000),
+):
+    idx_list = _split_symbols(index) if index is not None else None
+    return jsonable_encoder(
+        await _run_ddb_read(
+            ddb_get_index_trade_stats, idx_list, start_date=start_date, end_date=end_date, limit=limit or None
+        )
+    )
+
+
+@app.post("/ddb/sync/{dataset}", summary="触发按需拉取并写入 DolphinDB（复用到服务长驻连接池）")
+async def ddb_sync_dataset(
+    request: Request,
+    dataset: str,
+    body: Annotated[dict[str, Any] | None, Body(description="同步参数 JSON")] = None,
+):
+    cfg = DdbConfig.from_env()
+    td = _td(request)
+    params = dict(body or {})
+    params.setdefault("config", cfg)
+    params.setdefault("td", td)
+    key = dataset.strip().lower().replace("-", "_")
+    runners: dict[str, Any] = {
+        "universe": async_save_universe,
+        "bars": async_save_history_bar,
+        "xdxr": async_save_xdxr,
+        "ticks": async_save_ticks,
+        "auction": async_save_auction,
+        "minutes": async_save_minutes,
+        "capital_flow": async_save_capital_flow,
+        "daily_snapshot": async_save_daily_snapshot,
+        "snapshot": async_save_daily_snapshot,
+        "finance_snapshot": async_save_finance_snapshot,
+        "finance": async_save_finance_snapshot,
+        "financial_reports": async_save_financial_reports,
+        "industry_history": async_save_industry_history,
+        "industry": async_save_industry_history,
+        "block_members": async_save_block_members,
+        "blocks": async_save_block_members,
+        "boards": async_save_boards,
+        "index_members": async_save_index_members,
+        "unusual_events": async_save_unusual,
+        "unusual": async_save_unusual,
+        "index_trade_stats": async_save_index_trade_stats,
+    }
+    fn = runners.get(key)
+    if fn is None:
+        raise HTTPException(404, f"未知同步数据集 {dataset!r}，可选：{sorted(runners)}")
+    params.setdefault("show_progress", False) if "show_progress" in inspect.signature(fn).parameters else None
+    res = await fn(**params)
+    return jsonable_encoder({"dataset": key, "result": _dump(res)})
 
 
 @app.get("/indicators", summary="批量 K线 + 技术指标（MACD/KDJ/RSI/BOLL/MA/EMA）")

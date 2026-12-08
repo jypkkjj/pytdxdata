@@ -20,14 +20,20 @@ docker compose logs -f
 # 查看服务健康状态
 docker compose ps
 
-# 进入容器执行 tdx_ddb
+# 进入容器执行 tdx_ddb（初始化含衍生品 fut_* 与全部扩展表）
+docker compose exec pytdxdata python -m tdx_ddb init --include-futures --include-extra
 docker compose exec pytdxdata python -m tdx_ddb --help
 docker compose exec pytdxdata python -c "from tdx_ddb import get_universe, get_bars; print(len(get_universe('stock')), len(get_bars('sz000001', 'day', count=3, adjust='qfq')))"
 
-# 通过 HTTP / RPC 远程读取容器所连 DolphinDB 中的 get_universe / get_bars（宿主机或外部客户端均可调用）
+# 启动每日收盘自动同步（带高性价比 --extra 扩展数据集）
+docker compose exec -d pytdxdata python -m tdx_ddb.scheduler --extra capital_flow daily_snapshot finance_snapshot financial_reports industry_history boards index_members block_members unusual_events
+
+# 通过 HTTP / RPC 远程读写容器所连 DolphinDB 数据集（宿主机或外部客户端均可调用）
 curl -s "http://127.0.0.1:16667/ddb/universe?market=etf&limit=5"
 curl -s "http://127.0.0.1:16667/ddb/bars/sz000001?period=day&count=3&adjust=qfq"
-python examples/rpc_client.py  # 或在 Python 中调用 ddb_get_universe("etf") / ddb_get_bars("sz000001", count=3, adjust="qfq")
+curl -s "http://127.0.0.1:16667/ddb/capital-flow?symbols=sz000001&limit=5"
+curl -s -X POST "http://127.0.0.1:16667/ddb/sync/capital_flow" -H "Content-Type: application/json" -d '{"symbols":["sz000001"]}'
+python examples/rpc_client.py  # 或调用 ddb_get_* / ddb_sync(...)
 
 # 停止并移除容器（保留缓存卷）
 docker compose down

@@ -84,9 +84,12 @@ curl -s "http://192.168.50.184:16667/universe?market=sz&limit=5&full_names=false
 
 # 获取港股/美股/中金所清单（全市场可用 market=all，limit=0 表示不截断）
 curl -s "http://192.168.50.184:16667/universe?market=hk&limit=5"
+curl -s "http://192.168.50.184:16667/universe?market=us&limit=5"
+curl -s "http://192.168.50.184:16667/universe?market=cffex&limit=5"
 
 # 跨市场批量报价（A股五档 + 港股 + 美股 + 期货盘口）
 curl -s "http://192.168.50.184:16667/quotes?symbols=sh600000,sz000001,hk00700,usAAPL,cffex:IFL0"
+curl -s "http://192.168.50.184:16667/quotes?symbols=shf:rbL8"
 
 # 使用自定义字段位查询（走 MAC/EX 0x122B，带股票名称与主力净流入 0x38）
 curl -s "http://192.168.50.184:16667/quotes?symbols=sh600000,sz000001&fields=0x00,0x04,0x38"
@@ -110,6 +113,7 @@ curl -s "http://192.168.50.184:16667/kline/sh600000?period=day&count=10&adjust=q
 # 港股 / 美股 / 期货 K 线
 curl -s "http://192.168.50.184:16667/kline/hk00700?period=day&count=5"
 curl -s "http://192.168.50.184:16667/kline/cffex:IFL0?period=day&count=5"
+curl -s "http://192.168.50.184:16667/kline/shf:rbL8?period=day&count=10"
 
 # 按日期区间拉取 1 分钟 K 线（右端贴近最新时内部走快速倒推）
 curl -s "http://192.168.50.184:16667/kline/sh600000?period=min1&start_date=2026-12-01&end_date=2026-12-05"
@@ -276,9 +280,11 @@ curl -s -X POST "http://192.168.50.184:16667/raw/get_ex_instrument_count" \
   -d '{}'
 ```
 
-### 3.10 DolphinDB 本地标的清单、行情与复权查询（`tdx_ddb`）
+### 3.10 DolphinDB 本地标的清单、行情与全量数据集读写（`tdx_ddb`）
 
 服务端默认通过 `DdbConfig.from_env()` 读取 DolphinDB 连接配置（`TDX_DDB_HOST` / `TDX_DDB_PORT` / `TDX_DDB_USER` / `TDX_DDB_PASSWORD`）：
+
+#### 1) 代码清单与跨市场 / 复权 K 线读取
 
 ```bash
 # 从 DolphinDB 读取本地代码清单（market 直接支持 sz/sh/hk 与 stock/index/etf，也支持混传与分页）
@@ -292,8 +298,86 @@ curl -s "http://192.168.50.184:16667/ddb/bars/sz000001?period=day&count=800&adju
 # 读取 5 分钟线并改用等比复权因子（fq_mode=ratio）
 curl -s "http://192.168.50.184:16667/ddb/bars/sz000001?period=min_5&count=500&adjust=qfq&fq_mode=ratio"
 
+# 读取港股并启用 normalize_vol=true（主板/基金/港股通按 ×100 折算为股，可转债按 ×10 折算为张）
+curl -s "http://192.168.50.184:16667/ddb/bars/hk00700?period=day&count=30&normalize_vol=true"
+
+# 读取期货日线/分钟线（自动路由到 fut_<period>，额外返回 settle 结算价与 position 持仓量）
+curl -s "http://192.168.50.184:16667/ddb/bars/cffex:IFL0?period=day&count=30"
+
 # 批量按日期区间读取多只标的（period 同时兼容 min5 与 min_5 等写法；不传 count 与日期时返回全部历史）
 curl -s "http://192.168.50.184:16667/ddb/bars?symbols=sz000001,sh600000,sh880823&period=day&start_date=2024-01-01&adjust=hfq"
+```
+
+#### 2) 扩展行情与基本面 / 板块数据集读取
+
+| 路由 | 对应存储表 | 关键查询参数 |
+| --- | --- | --- |
+| `GET /ddb/ticks` / `GET /ddb/ticks/{symbol}` | `dfs://tdx_tick.ticks` | `symbols`, `start_date`, `end_date`, `limit`, `normalize_vol` |
+| `GET /ddb/auction` | `dfs://tdx_tick.auction` | `symbols`, `start_date`, `end_date`, `limit` |
+| `GET /ddb/minutes` | `dfs://tdx_min.minutes` | `symbols`, `start_date`, `end_date`, `limit` |
+| `GET /ddb/capital-flow` | `dfs://tdx_day.capital_flow` | `symbols`, `start_date`, `end_date`, `limit` |
+| `GET /ddb/snapshot` | `dfs://tdx_day.daily_snapshot` | `symbols`, `start_date`, `end_date`, `limit` |
+| `GET /ddb/finance` | `dfs://tdx_meta.finance_snapshot` | `symbols`, `start_date`, `end_date`, `limit` |
+| `GET /ddb/financial-reports` | `dfs://tdx_meta.financial_reports` | `symbols`, `report_date`, `start_date`, `end_date`, `parse_fields`, `limit` |
+| `GET /ddb/industry` | `dfs://tdx_meta.industry_history` | `symbols`, `trading_date`, `start_date`, `end_date`, `limit` |
+| `GET /ddb/blocks` | `dfs://tdx_meta.block_members` | `board`, `category`, `symbols`, `trading_date`, `limit` |
+| `GET /ddb/boards` | `dfs://tdx_meta.boards` | `kind`, `symbols`, `trading_date`, `limit` |
+| `GET /ddb/index-members` | `dfs://tdx_meta.index_members` | `index`, `symbols`, `trading_date`, `limit` |
+| `GET /ddb/unusual` | `dfs://tdx_day.unusual_events` | `symbols`, `start_date`, `end_date`, `limit` |
+| `GET /ddb/index-trade-stats` | `dfs://tdx_min.index_trade_stats` | `index`, `start_date`, `end_date`, `limit` |
+
+```bash
+# 1. 逐笔成交（批量或单标的，支持 normalize_vol）
+curl -s "http://192.168.50.184:16667/ddb/ticks?symbols=sz000001,sh600000&start_date=2026-12-01&limit=20"
+curl -s "http://192.168.50.184:16667/ddb/ticks/hk00700?start_date=2026-12-01&normalize_vol=true&limit=20"
+
+# 2. 集合竞价 / 分时走势
+curl -s "http://192.168.50.184:16667/ddb/auction?symbols=sz000001&start_date=2026-12-01&limit=20"
+curl -s "http://192.168.50.184:16667/ddb/minutes?symbols=sh600000&start_date=2026-12-01&limit=20"
+
+# 3. 资金流向 / 个股特征快照（含换手率）/ 财务快照
+curl -s "http://192.168.50.184:16667/ddb/capital-flow?symbols=sz000001,sh600000&start_date=2026-12-01&limit=20"
+curl -s "http://192.168.50.184:16667/ddb/snapshot?symbols=sz000001&start_date=2026-12-01&limit=20"
+curl -s "http://192.168.50.184:16667/ddb/finance?symbols=sz000001&limit=10"
+
+# 4. 专业历史财报 gpcw（parse_fields=true 返回解析后的 fields 字典；false 返回原始 fields_json）
+curl -s "http://192.168.50.184:16667/ddb/financial-reports?symbols=000001&report_date=2026-09-30&parse_fields=true&limit=5"
+
+# 5. 行业历史 / 板块成分 / 板块行情 / 指数成分 / 市场异动 / 指数分钟笔数汇总
+curl -s "http://192.168.50.184:16667/ddb/industry?symbols=sz000001,sh600000&limit=20"
+curl -s "http://192.168.50.184:16667/ddb/blocks?board=%E5%8D%8A%E5%AF%BC%E4%BD%93&limit=20"
+curl -s "http://192.168.50.184:16667/ddb/boards?kind=industry&limit=20"
+curl -s "http://192.168.50.184:16667/ddb/index-members?index=sh000016&limit=50"
+curl -s "http://192.168.50.184:16667/ddb/unusual?symbols=sz000001&limit=20"
+curl -s "http://192.168.50.184:16667/ddb/index-trade-stats?index=sh000016&limit=20"
+```
+
+#### 3) 按需触发入库：`POST /ddb/sync/{dataset}`
+
+支持的数据集名：`universe`、`bars`、`xdxr`、`ticks`、`auction`、`minutes`、`capital_flow`、`daily_snapshot`（别名 `snapshot`）、`finance_snapshot`（别名 `finance`）、`financial_reports`、`industry_history`（别名 `industry`）、`block_members`（别名 `blocks`）、`boards`、`index_members`、`unusual_events`（别名 `unusual`）、`index_trade_stats`（也兼容连字符写法如 `capital-flow`）。请求体 JSON 字段透传给对应的 `async_save_*` 函数（服务端自动复用长驻连接池 `td`）：
+
+```bash
+# 同步代码清单 / 跨市场 K 线 / 除权除息
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/universe" -H "Content-Type: application/json" -d '{"markets":["sh","sz","hk","us","cffex"]}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/bars" -H "Content-Type: application/json" -d '{"symbols":["sz000001","hk00700","cffex:IFL0"],"periods":["day","min_5"],"normalize_vol":true}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/xdxr" -H "Content-Type: application/json" -d '{"symbols":["sz000001","sh600000"]}'
+
+# 同步逐笔 / 竞价 / 分时 / 资金流 / 快照 / 异动 / 指数统计
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/ticks" -H "Content-Type: application/json" -d '{"symbols":["sz000001","hk00700"],"normalize_vol":true}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/auction" -H "Content-Type: application/json" -d '{"symbols":["sz000001"]}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/minutes" -H "Content-Type: application/json" -d '{"symbols":["sh600000"]}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/capital_flow" -H "Content-Type: application/json" -d '{"symbols":["sz000001","sh600000"]}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/daily_snapshot" -H "Content-Type: application/json" -d '{"symbols":["sz000001"]}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/unusual_events" -H "Content-Type: application/json" -d '{"market":"all"}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/index_trade_stats" -H "Content-Type: application/json" -d '{"indexes":["sh000016"]}'
+
+# 同步财务快照 / 专业财报 gpcw（支持 limit_files 与 force）/ 行业 / 板块成分 / 板块行情 / 指数成分
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/finance_snapshot" -H "Content-Type: application/json" -d '{"symbols":["sz000001"]}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/financial_reports" -H "Content-Type: application/json" -d '{"limit_files":4}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/industry_history" -H "Content-Type: application/json" -d '{}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/block_members" -H "Content-Type: application/json" -d '{}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/boards" -H "Content-Type: application/json" -d '{"kinds":["industry","concept","style"]}'
+curl -s -X POST "http://192.168.50.184:16667/ddb/sync/index_members" -H "Content-Type: application/json" -d '{"indexes":["sh000016","sh000300"]}'
 ```
 
 ---
@@ -301,6 +385,6 @@ curl -s "http://192.168.50.184:16667/ddb/bars?symbols=sz000001,sh600000,sh880823
 ## 4. 运行测试
 
 ```bash
-# 运行 FastAPI 服务测试（离线 mock，40 项用例）
+# 运行 FastAPI 服务测试（离线 mock，41 项用例）
 uv run --group demo pytest tests/test_fastapi_server.py -v
 ```

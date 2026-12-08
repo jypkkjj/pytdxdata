@@ -26,13 +26,23 @@ from ._progress import ProgressBar, format_duration
 from .config import (
     DAY_BAR_COLUMNS,
     FULL_MAX_BARS,
+    FUT_DAY_BAR_COLUMNS,
+    FUT_MIN_BAR_COLUMNS,
     MIN_BAR_COLUMNS,
     DdbConfig,
+    futures_table_name,
+    is_derivative_symbol,
     is_minute_period,
     parse_adjust,
     parse_period,
+    vol_unit_multiplier,
 )
-from .schema import _ddb_quote, ddb_session, ensure_period_table
+from .schema import (
+    _ddb_quote,
+    ddb_session,
+    ensure_futures_period_table,
+    ensure_period_table,
+)
 from .universe import resolve_target_symbols
 
 log = logging.getLogger(__name__)
@@ -57,8 +67,10 @@ class BarSyncStats:
     elapsed_seconds: float = 0.0
 
 
-def _empty_bars_df(is_minute: bool) -> pd.DataFrame:
-    cols = {
+def _empty_bars_df(
+    is_minute: bool, *, include_derivatives: bool = False
+) -> pd.DataFrame:
+    cols: dict[str, pd.Series] = {
         "symbol": pd.Series(dtype="object"),
         "code": pd.Series(dtype="object"),
         "open": pd.Series(dtype="float64"),
@@ -68,6 +80,9 @@ def _empty_bars_df(is_minute: bool) -> pd.DataFrame:
         "vol": pd.Series(dtype="float64"),
         "amount": pd.Series(dtype="float64"),
     }
+    if include_derivatives:
+        cols["settle"] = pd.Series(dtype="float64")
+        cols["position"] = pd.Series(dtype="float64")
     if is_minute:
         cols["datetime"] = pd.Series(dtype="datetime64[ns]")
     cols["trading_date"] = pd.Series(dtype="datetime64[ns]")
@@ -91,16 +106,27 @@ def _bars_to_dataframe(
     rows: list[SecurityBar] | Any,
     *,
     is_minute: bool,
+    include_derivatives: bool = False,
+    normalize_vol: bool = False,
 ) -> pd.DataFrame:
     """将 ``get_bars`` 返回转换为匹配 DolphinDB 表结构的 DataFrame。"""
-    target_cols = list(MIN_BAR_COLUMNS if is_minute else DAY_BAR_COLUMNS)
+    if include_derivatives:
+        target_cols = list(FUT_MIN_BAR_COLUMNS if is_minute else FUT_DAY_BAR_COLUMNS)
+    else:
+        target_cols = list(MIN_BAR_COLUMNS if is_minute else DAY_BAR_COLUMNS)
     df_existing = to_pandas_frame(rows)
 
     if df_existing is not None:
         if df_existing.empty:
-            return _empty_bars_df(is_minute)
+            return _empty_bars_df(is_minute, include_derivatives=include_derivatives)
         df = df_existing.copy()
-        for col in ("open", "high", "low", "close", "vol", "amount"):
+        num_cols = ["open", "high", "low", "close", "vol", "amount"]
+        if include_derivatives:
+            for extra in ("settle", "position"):
+                if extra not in df.columns:
+                    df[extra] = float("nan")
+            num_cols.extend(["settle", "position"])
+        for col in num_cols:
             df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
         df["symbol"] = df["symbol"].astype(str).str.strip()
         df["code"] = df["code"].astype(str).str.strip()
@@ -113,7 +139,7 @@ def _bars_to_dataframe(
     else:
         items = [b for b in (rows or []) if _is_valid_bar(b, is_minute=is_minute)]
         if not items:
-            return _empty_bars_df(is_minute)
+            return _empty_bars_df(is_minute, include_derivatives=include_derivatives)
         data: dict[str, Any] = {
             "symbol": [str(b.symbol).strip() for b in items],
             "code": [str(b.code).strip() for b in items],
@@ -124,6 +150,15 @@ def _bars_to_dataframe(
             "vol": [float(b.vol) for b in items],
             "amount": [float(b.amount) for b in items],
         }
+        if include_derivatives:
+            data["settle"] = [
+                float(b.settle) if b.settle is not None else float("nan")
+                for b in items
+            ]
+            data["position"] = [
+                float(b.position) if b.position is not None else float("nan")
+                for b in items
+            ]
         if is_minute:
             data["datetime"] = pd.to_datetime(
                 [b.datetime for b in items], errors="coerce"
@@ -134,7 +169,11 @@ def _bars_to_dataframe(
         df = pd.DataFrame(data, columns=target_cols)
 
     if df.empty:
-        return _empty_bars_df(is_minute)
+        return _empty_bars_df(is_minute, include_derivatives=include_derivatives)
+
+    if normalize_vol:
+        mults = df["symbol"].map(vol_unit_multiplier)
+        df["vol"] = df["vol"] * mults
 
     time_col = "datetime" if is_minute else "trading_date"
     min_ts = _MIN_MIN_TS if is_minute else _MIN_DAY_TS
@@ -146,7 +185,7 @@ def _bars_to_dataframe(
     )
     df = df[valid]
     if df.empty:
-        return _empty_bars_df(is_minute)
+        return _empty_bars_df(is_minute, include_derivatives=include_derivatives)
     df = df.drop_duplicates(subset=["symbol", time_col], keep="last").reset_index(drop=True)
     return df
 
@@ -210,6 +249,8 @@ async def _fetch_per_symbol_resilient(
     count: int,
     end_dt: datetime | None,
     concurrency: int,
+    include_derivatives: bool = False,
+    normalize_vol: bool = False,
     pbar: ProgressBar | None = None,
 ) -> tuple[list[pd.DataFrame], dict[str, str]]:
     """逐只并发拉取 K 线（单只失败不连累整批）。"""
@@ -237,7 +278,12 @@ async def _fetch_per_symbol_resilient(
                         adjust=adjust,
                         pipeline=1,
                     )
-                df = _bars_to_dataframe(raw, is_minute=is_minute)
+                df = _bars_to_dataframe(
+                    raw,
+                    is_minute=is_minute,
+                    include_derivatives=include_derivatives,
+                    normalize_vol=normalize_vol,
+                )
                 if not df.empty:
                     frames.append(df)
                 if pbar is not None:
@@ -284,16 +330,22 @@ async def _sync_one_period(
     ensure_tables: bool,
     show_progress: bool,
     progress_callback: Callable[[str, int, int, int], None] | None,
+    include_derivatives: bool = False,
+    normalize_vol: bool = False,
 ) -> BarSyncStats:
     is_minute = is_minute_period(period_name)
+    target_table = futures_table_name(period_name) if include_derivatives else period_name
     if ensure_tables:
-        db_path, table_name, _ = ensure_period_table(conn, period_name, cfg)
+        if include_derivatives:
+            db_path, table_name, _ = ensure_futures_period_table(conn, period_name, cfg)
+        else:
+            db_path, table_name, _ = ensure_period_table(conn, period_name, cfg)
     else:
         db_path = cfg.db_for_period(period_name)
-        table_name = period_name
+        table_name = target_table
 
     stats = BarSyncStats(
-        period=period_name,
+        period=table_name,
         db_path=db_path,
         table_name=table_name,
         target_symbols=len(symbols),
@@ -302,7 +354,7 @@ async def _sync_one_period(
     if not symbols:
         return stats
 
-    pbar = ProgressBar(period_name, len(symbols), enabled=show_progress, unit="行")
+    pbar = ProgressBar(table_name, len(symbols), enabled=show_progress, unit="行")
     cap = int(max_bars) if max_bars is not None else FULL_MAX_BARS[period]
     chunk_n = max(1, int(batch_size))
 
@@ -320,13 +372,15 @@ async def _sync_one_period(
                 end_dt=end_dt,
                 concurrency=concurrency,
                 is_minute=is_minute,
+                include_derivatives=include_derivatives,
+                normalize_vol=normalize_vol,
             )
             stats.failed_symbols.update(failures)
             written = _flush_frames(conn, db_path, table_name, frames)
             stats.rows_written += written
             pbar.advance(len(chunk), rows=written, failed=len(failures))
             if progress_callback:
-                progress_callback(period_name, min(pos + len(chunk), len(symbols)), len(symbols), written)
+                progress_callback(table_name, min(pos + len(chunk), len(symbols)), len(symbols), written)
         stats.elapsed_seconds = pbar.finish()
         return stats
 
@@ -369,6 +423,8 @@ async def _sync_one_period(
                     end_dt=end_dt,
                     concurrency=concurrency,
                     is_minute=is_minute,
+                    include_derivatives=include_derivatives,
+                    normalize_vol=normalize_vol,
                 )
                 stats.failed_symbols.update(failures)
                 filtered = [
@@ -380,7 +436,7 @@ async def _sync_one_period(
                 done_count += len(chunk)
                 pbar.advance(len(chunk), rows=written, failed=len(failures))
                 if progress_callback:
-                    progress_callback(period_name, done_count, len(symbols), written)
+                    progress_callback(table_name, done_count, len(symbols), written)
 
         for pos in range(0, len(small_items), chunk_n):
             chunk_items = small_items[pos : pos + chunk_n]
@@ -392,6 +448,8 @@ async def _sync_one_period(
                 count=cap,
                 end_dt=end_dt,
                 concurrency=concurrency,
+                include_derivatives=include_derivatives,
+                normalize_vol=normalize_vol,
                 pbar=pbar,
             )
             stats.failed_symbols.update(failures)
@@ -404,7 +462,7 @@ async def _sync_one_period(
             pbar.add_rows(written)
             done_count += len(chunk_items)
             if progress_callback:
-                progress_callback(period_name, done_count, len(symbols), written)
+                progress_callback(table_name, done_count, len(symbols), written)
 
     # 2) 全量/新标的路径：逐只并发并在短页自动停止，按批写库
     for pos in range(0, len(full_syms), chunk_n):
@@ -418,6 +476,8 @@ async def _sync_one_period(
             count=cap,
             end_dt=end_dt,
             concurrency=concurrency,
+            include_derivatives=include_derivatives,
+            normalize_vol=normalize_vol,
             pbar=pbar,
         )
         stats.failed_symbols.update(failures)
@@ -426,12 +486,12 @@ async def _sync_one_period(
         pbar.add_rows(written)
         done_count += len(chunk)
         if progress_callback:
-            progress_callback(period_name, done_count, len(symbols), written)
+            progress_callback(table_name, done_count, len(symbols), written)
 
     stats.elapsed_seconds = pbar.finish()
     log.info(
         "save_history_bar[%s] 完成: targets=%d (inc=%d, full=%d), rows=%d, failed=%d, elapsed=%s",
-        period_name,
+        table_name,
         stats.target_symbols,
         stats.incremental_symbols,
         stats.full_symbols,
@@ -452,6 +512,8 @@ async def _fetch_chunk_date_range(
     end_dt: datetime | None,
     concurrency: int,
     is_minute: bool,
+    include_derivatives: bool = False,
+    normalize_vol: bool = False,
 ) -> tuple[list[pd.DataFrame], dict[str, str]]:
     """按日期区间拉取一批标的；批量失败时自动降级为逐只容错重试。"""
     try:
@@ -463,7 +525,12 @@ async def _fetch_chunk_date_range(
             end_date=end_dt,
             concurrency=concurrency,
         )
-        df = _bars_to_dataframe(raw, is_minute=is_minute)
+        df = _bars_to_dataframe(
+            raw,
+            is_minute=is_minute,
+            include_derivatives=include_derivatives,
+            normalize_vol=normalize_vol,
+        )
         return ([df] if not df.empty else []), {}
     except Exception as exc:  # noqa: BLE001 - 批量拉取异常时降级为逐只重试
         log.warning(
@@ -480,6 +547,8 @@ async def _fetch_chunk_date_range(
             count=FULL_MAX_BARS[period],
             end_dt=end_dt,
             concurrency=concurrency,
+            include_derivatives=include_derivatives,
+            normalize_vol=normalize_vol,
         )
 
 
@@ -500,11 +569,14 @@ async def async_save_history_bar(
     data_types: str | Sequence[str] = ("stock",),
     periods: str | KlinePeriod | int | Sequence[str | KlinePeriod | int] = ("day",),
     *,
+    symbols: str | Sequence[str] | None = None,
+    markets: str | Sequence[str] | None = None,
     mode: Literal["incremental", "all"] = "incremental",
     start_date: str | date | datetime | None = None,
     end_date: str | date | datetime | None = None,
     other_codes: Sequence[str] | None = None,
     adjust: Adjust | str | int = Adjust.NONE,
+    normalize_vol: bool = False,
     config: DdbConfig | None = None,
     td: TdxData | None = None,
     session: Any | None = None,
@@ -517,32 +589,7 @@ async def async_save_history_bar(
     show_progress: bool = True,
     progress_callback: Callable[[str, int, int, int], None] | None = None,
 ) -> dict[str, BarSyncStats]:
-    """异步下载并保存指定标的类型与周期的 K 线至 DolphinDB。
-
-    参数:
-        data_types: 数据类型，支持 ``'stock'`` / ``'index'`` / ``'etf'`` / ``'other'`` / ``'all'``
-            的一个或多个，如 ``['index', 'other']``。
-        periods: K 线周期，支持 ``'min_1'`` / ``'min_5'`` / ``'day'`` 等全部
-            ``KlinePeriod`` 成员的一个或多个。
-        mode: ``'incremental'``（增量，按各标的数据库最新时间续传，新标的自动全量）
-            或 ``'all'``（全量下载）。
-        start_date / end_date: 可选显式日期区间；指定 ``start_date`` 时按区间拉取并 upsert。
-        other_codes: ``data_types`` 包含 ``'other'`` 或 ``'all'`` 时的自定义代码列表，
-            默认 ``['880823']``。
-        adjust: 复权方式（默认 ``Adjust.NONE``，可选 ``'qfq'`` / ``'hfq'`` / ``Adjust.HFQ`` 等）。
-        config: DolphinDB 与缓存配置（默认连接 ``192.168.50.11:8848``）。
-        td: 可选外部已启动的 ``TdxData`` 实例。
-        session: 可选外部已连接的 ``dolphindb.session``。
-        batch_size: 每批写入 DolphinDB 的标的数量（默认 200）。
-        concurrency: 逐只路径并发数（默认 8）。
-        max_bars: 全量下载时每只标的最大拉取条数上限，默认按周期内置上限。
-        ensure_tables: 写入前是否自动确保库表存在（默认 ``True``）。
-        from_ddb_universe: 是否优先从 DolphinDB ``universe`` 表读取股票/指数/ETF 清单；
-            表为空时自动下载并保存沪深清单。
-        use_cache: 是否启用 pytdxdata 本地磁盘缓存（默认 ``False``，避免残缺缓存影响补全）。
-        show_progress: 是否显示下载进度条并在结束时打印总耗时（默认 ``True``）。
-        progress_callback: 可选回调 ``(period_name, finished_syms, total_syms, batch_rows)``。
-    """
+    """异步下载并保存指定标的类型/市场/代码与周期的 K 线至 DolphinDB（含港美股及期货 settle/position）。"""
     mode_norm = str(mode).strip().lower()
     if mode_norm not in ("incremental", "all"):
         raise ValueError(f"mode 必须为 'incremental' 或 'all'，收到: {mode!r}")
@@ -557,7 +604,7 @@ async def async_save_history_bar(
     results: dict[str, BarSyncStats] = {}
     with ddb_session(cfg, session) as conn:
         async with tdx_client(td, cfg, use_cache=use_cache) as client:
-            symbols = await resolve_target_symbols(
+            target_symbols = await resolve_target_symbols(
                 data_types,
                 other_codes=other_codes,
                 cfg=cfg,
@@ -565,26 +612,56 @@ async def async_save_history_bar(
                 conn=conn,
                 from_ddb_universe=from_ddb_universe,
                 show_progress=show_progress,
+                markets=markets,
+                symbols=symbols,
             )
+            equity_syms = [s for s in target_symbols if not is_derivative_symbol(s)]
+            fut_syms = [s for s in target_symbols if is_derivative_symbol(s)]
+
             for period_name, kp in parsed_periods:
-                results[period_name] = await _sync_one_period(
-                    client,
-                    conn,
-                    cfg,
-                    symbols,
-                    period_name,
-                    kp,
-                    mode=mode_norm,  # type: ignore[arg-type]
-                    start_dt=start_dt,
-                    end_dt=end_dt,
-                    adjust=adj,
-                    batch_size=batch_size,
-                    concurrency=concurrency,
-                    max_bars=max_bars,
-                    ensure_tables=ensure_tables,
-                    show_progress=show_progress,
-                    progress_callback=progress_callback,
-                )
+                if equity_syms or not fut_syms:
+                    results[period_name] = await _sync_one_period(
+                        client,
+                        conn,
+                        cfg,
+                        equity_syms,
+                        period_name,
+                        kp,
+                        mode=mode_norm,  # type: ignore[arg-type]
+                        start_dt=start_dt,
+                        end_dt=end_dt,
+                        adjust=adj,
+                        batch_size=batch_size,
+                        concurrency=concurrency,
+                        max_bars=max_bars,
+                        ensure_tables=ensure_tables,
+                        show_progress=show_progress,
+                        progress_callback=progress_callback,
+                        include_derivatives=False,
+                        normalize_vol=normalize_vol,
+                    )
+                if fut_syms:
+                    fut_key = futures_table_name(period_name) if equity_syms else period_name
+                    results[fut_key] = await _sync_one_period(
+                        client,
+                        conn,
+                        cfg,
+                        fut_syms,
+                        period_name,
+                        kp,
+                        mode=mode_norm,  # type: ignore[arg-type]
+                        start_dt=start_dt,
+                        end_dt=end_dt,
+                        adjust=adj,
+                        batch_size=batch_size,
+                        concurrency=concurrency,
+                        max_bars=max_bars,
+                        ensure_tables=ensure_tables,
+                        show_progress=show_progress,
+                        progress_callback=progress_callback,
+                        include_derivatives=True,
+                        normalize_vol=normalize_vol,
+                    )
     if show_progress:
         total_rows = sum(st.rows_written for st in results.values())
         total_elapsed = time.perf_counter() - t_total
@@ -600,11 +677,14 @@ def save_history_bar(
     data_types: str | Sequence[str] = ("stock",),
     periods: str | KlinePeriod | int | Sequence[str | KlinePeriod | int] = ("day",),
     *,
+    symbols: str | Sequence[str] | None = None,
+    markets: str | Sequence[str] | None = None,
     mode: Literal["incremental", "all"] = "incremental",
     start_date: str | date | datetime | None = None,
     end_date: str | date | datetime | None = None,
     other_codes: Sequence[str] | None = None,
     adjust: Adjust | str | int = Adjust.NONE,
+    normalize_vol: bool = False,
     config: DdbConfig | None = None,
     td: TdxData | None = None,
     session: Any | None = None,
@@ -622,11 +702,14 @@ def save_history_bar(
         lambda: async_save_history_bar(
             data_types=data_types,
             periods=periods,
+            symbols=symbols,
+            markets=markets,
             mode=mode,
             start_date=start_date,
             end_date=end_date,
             other_codes=other_codes,
             adjust=adjust,
+            normalize_vol=normalize_vol,
             config=config,
             td=td,
             session=session,

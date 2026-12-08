@@ -62,9 +62,40 @@ if str(_ROOT) not in sys.path:
 
 import pandas as pd
 
-from tdx_ddb import DdbConfig
+from tdx_ddb import (
+    DdbConfig,
+    async_save_auction,
+    async_save_block_members,
+    async_save_boards,
+    async_save_capital_flow,
+    async_save_daily_snapshot,
+    async_save_finance_snapshot,
+    async_save_financial_reports,
+    async_save_history_bar,
+    async_save_index_members,
+    async_save_index_trade_stats,
+    async_save_industry_history,
+    async_save_minutes,
+    async_save_ticks,
+    async_save_universe,
+    async_save_unusual,
+    async_save_xdxr,
+)
+from tdx_ddb import get_auction as ddb_get_auction
 from tdx_ddb import get_bars as ddb_get_bars
+from tdx_ddb import get_block_members as ddb_get_block_members
+from tdx_ddb import get_boards as ddb_get_boards
+from tdx_ddb import get_capital_flow as ddb_get_capital_flow
+from tdx_ddb import get_daily_snapshot as ddb_get_daily_snapshot
+from tdx_ddb import get_finance_snapshot as ddb_get_finance_snapshot
+from tdx_ddb import get_financial_reports as ddb_get_financial_reports
+from tdx_ddb import get_index_members as ddb_get_index_members
+from tdx_ddb import get_index_trade_stats as ddb_get_index_trade_stats
+from tdx_ddb import get_industry_history as ddb_get_industry_history
+from tdx_ddb import get_minutes as ddb_get_minutes
+from tdx_ddb import get_ticks as ddb_get_ticks
 from tdx_ddb import get_universe as ddb_get_universe
+from tdx_ddb import get_unusual as ddb_get_unusual
 from tdx_ddb.config import parse_period as parse_ddb_period
 
 log = logging.getLogger("pytdxdata.rpc_server")
@@ -120,10 +151,12 @@ def _serialize_ddb_frame(df: Any) -> list[dict[str, Any]]:
     for rec in df.to_dict(orient="records"):
         item: dict[str, Any] = {}
         for k, v in rec.items():
-            if v is None or pd.isna(v):
+            if isinstance(v, (list, dict)):
+                item[k] = v
+            elif v is None or pd.isna(v):
                 item[k] = None
             elif hasattr(v, "strftime"):
-                fmt = "%Y-%m-%d" if k == "trading_date" else "%Y-%m-%d %H:%M:%S"
+                fmt = "%Y-%m-%d" if k in ("trading_date", "report_date", "date") else "%Y-%m-%d %H:%M:%S"
                 item[k] = v.strftime(fmt)
             else:
                 val = v.item() if hasattr(v, "item") else v
@@ -329,6 +362,20 @@ class TdxRpcServer:
             "get_capital_flow": self._rpc_get_capital_flow,
             "get_bars": self._rpc_get_bars,
             "ddb_get_bars": self._rpc_ddb_get_bars,
+            "ddb_get_ticks": self._rpc_ddb_get_ticks,
+            "ddb_get_auction": self._rpc_ddb_get_auction,
+            "ddb_get_minutes": self._rpc_ddb_get_minutes,
+            "ddb_get_capital_flow": self._rpc_ddb_get_capital_flow,
+            "ddb_get_daily_snapshot": self._rpc_ddb_get_daily_snapshot,
+            "ddb_get_finance_snapshot": self._rpc_ddb_get_finance_snapshot,
+            "ddb_get_financial_reports": self._rpc_ddb_get_financial_reports,
+            "ddb_get_industry_history": self._rpc_ddb_get_industry_history,
+            "ddb_get_block_members": self._rpc_ddb_get_block_members,
+            "ddb_get_boards": self._rpc_ddb_get_boards,
+            "ddb_get_index_members": self._rpc_ddb_get_index_members,
+            "ddb_get_unusual": self._rpc_ddb_get_unusual,
+            "ddb_get_index_trade_stats": self._rpc_ddb_get_index_trade_stats,
+            "ddb_sync": self._rpc_ddb_sync,
             "get_indicators": self._rpc_get_indicators,
             "get_ticks": self._rpc_get_ticks,
             "get_minutes": self._rpc_get_minutes,
@@ -595,6 +642,7 @@ class TdxRpcServer:
         end_date: Any = None,
         fq_mode: str = "tdx",
         round_digits: int | None = None,
+        normalize_vol: bool = False,
     ) -> list[dict[str, Any]]:
         adj = Adjust.NONE if adjust is None else _parse_adjust(adjust)
         assert adj is not None
@@ -613,9 +661,229 @@ class TdxRpcServer:
             end_date=e_dt,
             fq_mode=fq_mode,  # type: ignore[arg-type]
             round_digits=round_digits,
+            normalize_vol=normalize_vol,
             config=cfg,
         )
         return _serialize_ddb_frame(df)
+
+    async def _ddb_read(self, fn: Any, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        cfg = DdbConfig.from_env()
+        df = await asyncio.to_thread(fn, *args, config=cfg, **kwargs)
+        return _serialize_ddb_frame(df)
+
+    async def _rpc_ddb_get_ticks(
+        self,
+        symbols: str | list[str] | None = None,
+        *,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+        normalize_vol: bool = False,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_ticks, symbols, start_date=start_date, end_date=end_date,
+            limit=limit, normalize_vol=normalize_vol,
+        )
+
+    async def _rpc_ddb_get_auction(
+        self,
+        symbols: str | list[str] | None = None,
+        *,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_auction, symbols, start_date=start_date, end_date=end_date, limit=limit,
+        )
+
+    async def _rpc_ddb_get_minutes(
+        self,
+        symbols: str | list[str] | None = None,
+        *,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 2000,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_minutes, symbols, start_date=start_date, end_date=end_date, limit=limit,
+        )
+
+    async def _rpc_ddb_get_capital_flow(
+        self,
+        symbols: str | list[str] | None = None,
+        *,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_capital_flow, symbols, start_date=start_date, end_date=end_date, limit=limit,
+        )
+
+    async def _rpc_ddb_get_daily_snapshot(
+        self,
+        symbols: str | list[str] | None = None,
+        *,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_daily_snapshot, symbols, start_date=start_date, end_date=end_date, limit=limit,
+        )
+
+    async def _rpc_ddb_get_finance_snapshot(
+        self,
+        symbols: str | list[str] | None = None,
+        *,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_finance_snapshot, symbols, start_date=start_date, end_date=end_date, limit=limit,
+        )
+
+    async def _rpc_ddb_get_financial_reports(
+        self,
+        symbols: str | list[str] | None = None,
+        *,
+        report_date: Any = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        parse_fields: bool = True,
+        limit: int | None = 500,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_financial_reports, symbols, report_date=report_date,
+            start_date=start_date, end_date=end_date, parse_fields=parse_fields, limit=limit,
+        )
+
+    async def _rpc_ddb_get_industry_history(
+        self,
+        symbols: str | list[str] | None = None,
+        *,
+        trading_date: Any = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_industry_history, symbols, trading_date=trading_date,
+            start_date=start_date, end_date=end_date, limit=limit,
+        )
+
+    async def _rpc_ddb_get_block_members(
+        self,
+        board: str | None = None,
+        *,
+        category: int | None = None,
+        symbols: str | list[str] | None = None,
+        trading_date: Any = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_block_members, board=board, category=category, symbols=symbols,
+            trading_date=trading_date, start_date=start_date, end_date=end_date, limit=limit,
+        )
+
+    async def _rpc_ddb_get_boards(
+        self,
+        kind: str | None = None,
+        *,
+        symbols: str | list[str] | None = None,
+        trading_date: Any = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_boards, kind=kind, symbols=symbols, trading_date=trading_date,
+            start_date=start_date, end_date=end_date, limit=limit,
+        )
+
+    async def _rpc_ddb_get_index_members(
+        self,
+        index: str | None = None,
+        *,
+        symbols: str | list[str] | None = None,
+        trading_date: Any = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_index_members, index=index, symbols=symbols, trading_date=trading_date,
+            start_date=start_date, end_date=end_date, limit=limit,
+        )
+
+    async def _rpc_ddb_get_unusual(
+        self,
+        symbols: str | list[str] | None = None,
+        *,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 1000,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_unusual, symbols, start_date=start_date, end_date=end_date, limit=limit,
+        )
+
+    async def _rpc_ddb_get_index_trade_stats(
+        self,
+        indexes: str | list[str] | None = None,
+        *,
+        start_date: Any = None,
+        end_date: Any = None,
+        limit: int | None = 2000,
+    ) -> list[dict[str, Any]]:
+        return await self._ddb_read(
+            ddb_get_index_trade_stats, indexes, start_date=start_date, end_date=end_date, limit=limit,
+        )
+
+    async def _rpc_ddb_sync(
+        self,
+        dataset: str,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        key = str(dataset).strip().lower().replace("-", "_")
+        runners: dict[str, Any] = {
+            "universe": async_save_universe,
+            "bars": async_save_history_bar,
+            "xdxr": async_save_xdxr,
+            "ticks": async_save_ticks,
+            "auction": async_save_auction,
+            "minutes": async_save_minutes,
+            "capital_flow": async_save_capital_flow,
+            "daily_snapshot": async_save_daily_snapshot,
+            "snapshot": async_save_daily_snapshot,
+            "finance_snapshot": async_save_finance_snapshot,
+            "finance": async_save_finance_snapshot,
+            "financial_reports": async_save_financial_reports,
+            "industry_history": async_save_industry_history,
+            "industry": async_save_industry_history,
+            "block_members": async_save_block_members,
+            "blocks": async_save_block_members,
+            "boards": async_save_boards,
+            "index_members": async_save_index_members,
+            "unusual_events": async_save_unusual,
+            "unusual": async_save_unusual,
+            "index_trade_stats": async_save_index_trade_stats,
+        }
+        fn = runners.get(key)
+        if fn is None:
+            raise ValueError(f"未知同步数据集 {dataset!r}，可选：{sorted(runners)}")
+        kwargs = dict(params or {})
+        kwargs.setdefault("config", DdbConfig.from_env())
+        kwargs.setdefault("td", self._td)
+        if "show_progress" in inspect.signature(fn).parameters:
+            kwargs.setdefault("show_progress", False)
+        res = await fn(**kwargs)
+        return _encode_value({"dataset": key, "result": res})
 
     async def _rpc_get_indicators(
         self,

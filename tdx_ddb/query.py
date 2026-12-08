@@ -14,11 +14,16 @@ from pytdxdata.symbols import parse_symbols
 from ._helpers import sql_string_list, sql_string_literal
 from .config import (
     DAY_BAR_COLUMNS,
+    FUT_DAY_BAR_COLUMNS,
+    FUT_MIN_BAR_COLUMNS,
     MIN_BAR_COLUMNS,
     DdbConfig,
+    futures_table_name,
+    is_derivative_symbol,
     is_minute_period,
     parse_adjust,
     parse_period,
+    vol_unit_multiplier,
 )
 from .history_bar import _empty_bars_df
 from .schema import ddb_session
@@ -74,13 +79,27 @@ def _build_time_cond(
     return f"trading_date {op} {ts.strftime('%Y.%m.%d')}"
 
 
-def _normalize_bars_frame(df: pd.DataFrame, *, is_minute: bool) -> pd.DataFrame:
+def _normalize_bars_frame(
+    df: pd.DataFrame,
+    *,
+    is_minute: bool,
+    include_derivatives: bool = False,
+) -> pd.DataFrame:
     """规范化从 DolphinDB 读出的 K 线 DataFrame 列序与数据类型。"""
-    target_cols = list(MIN_BAR_COLUMNS if is_minute else DAY_BAR_COLUMNS)
+    if include_derivatives:
+        target_cols = list(FUT_MIN_BAR_COLUMNS if is_minute else FUT_DAY_BAR_COLUMNS)
+    else:
+        target_cols = list(MIN_BAR_COLUMNS if is_minute else DAY_BAR_COLUMNS)
     if df is None or df.empty:
-        return _empty_bars_df(is_minute)
+        return _empty_bars_df(is_minute, include_derivatives=include_derivatives)
     out = df.copy()
-    for col in ("open", "high", "low", "close", "vol", "amount"):
+    num_cols = ["open", "high", "low", "close", "vol", "amount"]
+    if include_derivatives:
+        for extra in ("settle", "position"):
+            if extra not in out.columns:
+                out[extra] = float("nan")
+        num_cols.extend(["settle", "position"])
+    for col in num_cols:
         if col in out.columns:
             out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
     out["symbol"] = out["symbol"].astype(str).str.strip()
@@ -437,6 +456,7 @@ def _slice_tail_window(
     is_minute: bool,
     start: int,
     count: int | None,
+    include_derivatives: bool = False,
 ) -> pd.DataFrame:
     """按 ``pytdxdata.TdxData.get_bars`` 口径排序并截取尾部的 ``[start, start+count)`` 窗口。"""
     time_col = "datetime" if is_minute else "trading_date"
@@ -460,8 +480,92 @@ def _slice_tail_window(
             groups.append(grp.iloc[beg_idx:end_idx])
 
     if not groups:
-        return _empty_bars_df(is_minute)
+        return _empty_bars_df(is_minute, include_derivatives=include_derivatives)
     return pd.concat(groups, ignore_index=True)
+
+
+def _load_bars_for_table(
+    conn: Any,
+    db_path: str,
+    table_name: str,
+    symbols_list: Sequence[str],
+    *,
+    is_minute: bool,
+    include_derivatives: bool,
+    start: int,
+    count: int | None,
+    start_date: str | date | datetime | None,
+    end_date: str | date | datetime | None,
+) -> pd.DataFrame:
+    """从指定表（权益或衍生品 ``fut_*``）加载并切片 K 线数据。"""
+    if not symbols_list or not conn.existsTable(db_path, table_name):
+        return _empty_bars_df(is_minute, include_derivatives=include_derivatives)
+
+    time_col = "datetime" if is_minute else "trading_date"
+    db_q = sql_string_literal(db_path)
+    tbl_q = sql_string_literal(table_name)
+    syms_q = sql_string_list(symbols_list)
+
+    if start_date is not None or end_date is not None:
+        conds = [f"symbol in {syms_q}"]
+        if start_date is not None:
+            conds.append(_build_time_cond(start_date, is_minute=is_minute, is_end=False))
+        if end_date is not None:
+            conds.append(_build_time_cond(end_date, is_minute=is_minute, is_end=True))
+        where_sql = " and ".join(conds)
+        sql = (
+            f"select * from loadTable({db_q}, {tbl_q}) "
+            f"where {where_sql} order by symbol, {time_col}"
+        )
+        raw_df = conn.run(sql)
+        bars_df = _normalize_bars_frame(
+            raw_df, is_minute=is_minute, include_derivatives=include_derivatives
+        )
+        return _slice_tail_window(
+            bars_df,
+            symbols_list,
+            is_minute=is_minute,
+            start=0,
+            count=None,
+            include_derivatives=include_derivatives,
+        )
+
+    if count is not None:
+        limit_n = start + count
+        sql = (
+            f"select * from loadTable({db_q}, {tbl_q}) "
+            f"where symbol in {syms_q} "
+            f"context by symbol csort {time_col} desc limit {limit_n}"
+        )
+        raw_df = conn.run(sql)
+        bars_df = _normalize_bars_frame(
+            raw_df, is_minute=is_minute, include_derivatives=include_derivatives
+        )
+        return _slice_tail_window(
+            bars_df,
+            symbols_list,
+            is_minute=is_minute,
+            start=start,
+            count=count,
+            include_derivatives=include_derivatives,
+        )
+
+    sql = (
+        f"select * from loadTable({db_q}, {tbl_q}) "
+        f"where symbol in {syms_q} order by symbol, {time_col}"
+    )
+    raw_df = conn.run(sql)
+    bars_df = _normalize_bars_frame(
+        raw_df, is_minute=is_minute, include_derivatives=include_derivatives
+    )
+    return _slice_tail_window(
+        bars_df,
+        symbols_list,
+        is_minute=is_minute,
+        start=start,
+        count=None,
+        include_derivatives=include_derivatives,
+    )
 
 
 def get_bars(
@@ -475,24 +579,11 @@ def get_bars(
     end_date: str | date | datetime | None = None,
     fq_mode: FqMode = "tdx",
     round_digits: int | None = None,
+    normalize_vol: bool = False,
     config: DdbConfig | None = None,
     session: Any | None = None,
 ) -> pd.DataFrame:
-    """从 DolphinDB 读取不复权 K 线，并基于 ``xdxr`` 表按需计算前/后复权数据。
-
-    接口风格与 ``pytdxdata.TdxData.get_bars`` 保持一致：
-
-    - ``symbols`` 支持单只（如 ``'sz000001'``）或多只序列（如 ``['sz000001', 'sh600000']``），
-      输出按入参顺序拼接，每只标的内按时间正序排列。
-    - ``period`` 支持 ``KlinePeriod`` 枚举或字符串（如 ``'day'``、``'min_1'``、``'min_5'``）。
-    - ``adjust`` 支持 ``Adjust.NONE`` / ``'none'``（不复权）、``Adjust.QFQ`` / ``'qfq'``（前复权）、
-      ``Adjust.HFQ`` / ``'hfq'``（后复权）。
-    - ``start_date`` / ``end_date`` 与 ``start`` / ``count`` 互斥，优先按日期范围过滤；
-      未传日期范围且 ``count`` 也不为 ``None`` 时，按通达信口径从最新一根倒数取 ``[start, start+count)``；
-      两者都省略时返回全部历史。
-    - ``fq_mode`` 默认 ``'tdx'``（通达信精确递推复权，与实时 MAC 通道口径一致）；
-      可选 ``'ratio'``（等比复权因子法，价格恒正且严格保持日涨跌幅）。
-    """
+    """从 DolphinDB 读取不复权 K 线，并基于 ``xdxr`` 表按需计算前/后复权数据（自动支持港美股及期货）。"""
     if start < 0:
         raise ValueError(f"start 不能为负数: {start}")
     if count is not None and count < 0:
@@ -501,10 +592,17 @@ def get_bars(
     parsed_syms = parse_symbols(symbols)
     symbols_order: list[str] = []
     seen_syms: set[str] = set()
+    cn_syms: list[str] = []
     for sym in parsed_syms:
         if sym.text not in seen_syms:
             seen_syms.add(sym.text)
             symbols_order.append(sym.text)
+            if not sym.is_ex:
+                cn_syms.append(sym.text)
+
+    equity_syms = [s for s in symbols_order if not is_derivative_symbol(s)]
+    fut_syms = [s for s in symbols_order if is_derivative_symbol(s)]
+    has_fut = bool(fut_syms)
 
     table_name, _kp = parse_period(period)
     is_minute = is_minute_period(table_name)
@@ -516,58 +614,68 @@ def get_bars(
     if not symbols_order:
         return _empty_bars_df(is_minute)
     if start_date is None and end_date is None and count == 0:
-        return _empty_bars_df(is_minute)
-
-    time_col = "datetime" if is_minute else "trading_date"
+        return _empty_bars_df(is_minute, include_derivatives=has_fut)
 
     with ddb_session(cfg, session) as conn:
-        if not conn.existsTable(db_path, table_name):
-            return _empty_bars_df(is_minute)
+        parts: list[pd.DataFrame] = []
+        if equity_syms:
+            eq_df = _load_bars_for_table(
+                conn,
+                db_path,
+                table_name,
+                equity_syms,
+                is_minute=is_minute,
+                include_derivatives=False,
+                start=start,
+                count=count,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            if not eq_df.empty:
+                if has_fut:
+                    eq_df = eq_df.copy()
+                    eq_df["settle"] = float("nan")
+                    eq_df["position"] = float("nan")
+                    target_cols = list(
+                        FUT_MIN_BAR_COLUMNS if is_minute else FUT_DAY_BAR_COLUMNS
+                    )
+                    eq_df = eq_df[target_cols]
+                parts.append(eq_df)
 
-        db_q = sql_string_literal(db_path)
-        tbl_q = sql_string_literal(table_name)
-        syms_q = sql_string_list(symbols_order)
+        if fut_syms:
+            fut_df = _load_bars_for_table(
+                conn,
+                db_path,
+                futures_table_name(table_name),
+                fut_syms,
+                is_minute=is_minute,
+                include_derivatives=True,
+                start=start,
+                count=count,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            if not fut_df.empty:
+                parts.append(fut_df)
 
-        if start_date is not None or end_date is not None:
-            conds = [f"symbol in {syms_q}"]
-            if start_date is not None:
-                conds.append(_build_time_cond(start_date, is_minute=is_minute, is_end=False))
-            if end_date is not None:
-                conds.append(_build_time_cond(end_date, is_minute=is_minute, is_end=True))
-            where_sql = " and ".join(conds)
-            sql = (
-                f"select * from loadTable({db_q}, {tbl_q}) "
-                f"where {where_sql} order by symbol, {time_col}"
-            )
-            raw_df = conn.run(sql)
-            bars_df = _normalize_bars_frame(raw_df, is_minute=is_minute)
+        if not parts:
+            return _empty_bars_df(is_minute, include_derivatives=has_fut)
+        bars_df = parts[0] if len(parts) == 1 else pd.concat(parts, ignore_index=True)
+        if len(parts) > 1:
             bars_df = _slice_tail_window(
-                bars_df, symbols_order, is_minute=is_minute, start=0, count=None
-            )
-        elif count is not None:
-            limit_n = start + count
-            sql = (
-                f"select * from loadTable({db_q}, {tbl_q}) "
-                f"where symbol in {syms_q} "
-                f"context by symbol csort {time_col} desc limit {limit_n}"
-            )
-            raw_df = conn.run(sql)
-            bars_df = _normalize_bars_frame(raw_df, is_minute=is_minute)
-            bars_df = _slice_tail_window(
-                bars_df, symbols_order, is_minute=is_minute, start=start, count=count
-            )
-        else:
-            sql = (
-                f"select * from loadTable({db_q}, {tbl_q}) "
-                f"where symbol in {syms_q} order by symbol, {time_col}"
-            )
-            raw_df = conn.run(sql)
-            bars_df = _normalize_bars_frame(raw_df, is_minute=is_minute)
-            bars_df = _slice_tail_window(
-                bars_df, symbols_order, is_minute=is_minute, start=start, count=None
+                bars_df,
+                symbols_order,
+                is_minute=is_minute,
+                start=0,
+                count=None,
+                include_derivatives=True,
             )
 
-        if bars_df.empty or adj == Adjust.NONE:
+        if normalize_vol and not bars_df.empty:
+            bars_df = bars_df.copy()
+            bars_df["vol"] = bars_df["vol"] * bars_df["symbol"].map(vol_unit_multiplier)
+
+        if bars_df.empty or adj == Adjust.NONE or not cn_syms:
             if round_digits is not None and not bars_df.empty:
                 for col in _PRICE_COLS:
                     bars_df[col] = bars_df[col].round(int(round_digits))
@@ -581,9 +689,10 @@ def get_bars(
 
         meta_q = sql_string_literal(cfg.meta_db)
         xdxr_q = sql_string_literal(cfg.xdxr_table)
+        cn_q = sql_string_list(cn_syms)
         xd_sql = (
             f"select * from loadTable({meta_q}, {xdxr_q}) "
-            f"where symbol in {syms_q} and category in [1, 11] "
+            f"where symbol in {cn_q} and category in [1, 11] "
             f"order by symbol, date, category"
         )
         xdxr_df = conn.run(xd_sql)
@@ -594,12 +703,12 @@ def get_bars(
             return bars_df
 
         first_dates = (
-            _load_first_dates(conn, cfg, symbols_order, bars_df)
+            _load_first_dates(conn, cfg, cn_syms, bars_df)
             if adj == Adjust.HFQ
             else None
         )
         ref_daily_df = (
-            _load_ratio_reference_closes(conn, cfg, symbols_order)
+            _load_ratio_reference_closes(conn, cfg, cn_syms)
             if mode == "ratio" and (is_minute or start_date is not None or count is not None)
             else (bars_df if mode == "ratio" and not is_minute else None)
         )

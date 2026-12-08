@@ -133,8 +133,8 @@ all_cmds = tdx.raw.commands()
 raw_q = tdx.raw.get_security_quotes(stocks=[(1, "600000")])
 raw_srv = tdx.raw.mac_server_info()
 
-# 13) DolphinDB 本地标的清单、K 线与复权读取（封装 tdx_ddb.get_universe / get_bars，服务端通过 TDX_DDB_* 连接 DolphinDB）
-ddb_uni = tdx.ddb_get_universe("etf")                     # market 直接支持 sz/sh 与 stock/index/etf
+# 13) DolphinDB 本地全量数据集读取与按需落盘（封装 tdx_ddb，服务端通过 TDX_DDB_* 连接 DolphinDB）
+ddb_uni = tdx.ddb_get_universe("etf")                     # market 直接支持 sz/sh/hk 与 stock/index/etf
 ddb_uni_sh_stock = tdx.ddb_get_universe(["sh", "stock"])  # 支持市场与资产类别混传
 ddb_qfq = tdx.ddb_get_bars("sz000001", period="day", count=800, adjust="qfq", round_digits=2)
 ddb_min = tdx.ddb_get_bars(
@@ -145,6 +145,31 @@ ddb_min = tdx.ddb_get_bars(
     adjust="hfq",
     fq_mode="ratio",
 )
+# 港股手数折算与衍生品 fut_<period>（含 settle 结算价 / position 持仓量）
+ddb_hk = tdx.ddb_get_bars("hk00700", period="day", count=10, normalize_vol=True)
+ddb_fut = tdx.ddb_get_bars("cffex:IFL0", period="day", count=10)
+
+# 14) DolphinDB 扩展行情数据集读取（逐笔 / 竞价 / 分时 / 资金流 / 快照 / 异动 / 指数统计）
+ddb_ticks = tdx.ddb_get_ticks(["sz000001", "hk00700"], start_date="2026-12-01", normalize_vol=True, limit=10)
+ddb_auction = tdx.ddb_get_auction("sz000001", start_date="2026-12-01", limit=10)
+ddb_minutes = tdx.ddb_get_minutes("sh600000", start_date="2026-12-01", limit=10)
+ddb_flow = tdx.ddb_get_capital_flow(["sz000001", "sh600000"], start_date="2026-12-01", limit=10)
+ddb_snap = tdx.ddb_get_daily_snapshot("sz000001", start_date="2026-12-01", limit=10)
+ddb_unusual = tdx.ddb_get_unusual("sz000001", start_date="2026-12-01", limit=10)
+ddb_idx_stats = tdx.ddb_get_index_trade_stats("sh000016", start_date="2026-12-01", limit=10)
+
+# 15) DolphinDB 基本面 / 行业 / 板块 / 指数成分历史读取
+ddb_fin = tdx.ddb_get_finance_snapshot("sz000001", limit=5)
+ddb_gpcw = tdx.ddb_get_financial_reports("000001", report_date="2026-09-30", parse_fields=True, limit=2)
+ddb_ind = tdx.ddb_get_industry_history(["sz000001", "sh600000"], limit=10)
+ddb_blk = tdx.ddb_get_block_members(board="半导体", limit=10)
+ddb_boards = tdx.ddb_get_boards(kind="industry", limit=10)
+ddb_idx_members = tdx.ddb_get_index_members("sh000016", limit=50)
+
+# 16) 按需触发拉取并写入 DolphinDB（复用到服务端长驻 TdxData 连接池）
+sync_bars = tdx.ddb_sync("bars", symbols=["hk00700", "cffex:IFL0"], periods=["day"], normalize_vol=True)
+sync_flow = tdx.ddb_sync("capital_flow", symbols=["sz000001", "sh600000"])
+sync_gpcw = tdx.ddb_sync("financial_reports", limit_files=4)
 
 tdx.close()
 ```

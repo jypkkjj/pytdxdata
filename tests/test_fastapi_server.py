@@ -477,6 +477,56 @@ def test_ddb_universe(client, server_mod, monkeypatch):
     assert client.get("/ddb/universe?data_types=other").status_code == 400
 
 
+def test_ddb_extra_read_and_sync_endpoints(client, server_mod, monkeypatch):
+    import pandas as pd
+
+    monkeypatch.setattr(
+        server_mod,
+        "ddb_get_financial_reports",
+        lambda *a, **kw: pd.DataFrame([
+            {
+                "symbol": "sz000001",
+                "market": 0,
+                "code": "000001",
+                "report_date": pd.Timestamp("2026-09-30"),
+                "field_count": 2,
+                "fields": [1.25, 2.5],
+            }
+        ]),
+    )
+    rep = client.get("/ddb/financial-reports?symbols=sz000001")
+    assert rep.status_code == 200
+    assert rep.json()[0]["report_date"] == "2026-09-30"
+    assert rep.json()[0]["fields"] == [1.25, 2.5]
+
+    monkeypatch.setattr(
+        server_mod,
+        "ddb_get_capital_flow",
+        lambda *a, **kw: pd.DataFrame([
+            {"symbol": "sz000001", "code": "000001", "main_buy": 100.0, "trading_date": pd.Timestamp("2026-12-08")}
+        ]),
+    )
+    cf = client.get("/ddb/capital-flow?symbols=sz000001")
+    assert cf.status_code == 200 and cf.json()[0]["main_buy"] == 100.0
+
+    monkeypatch.setattr(
+        server_mod,
+        "ddb_get_ticks",
+        lambda *a, **kw: pd.DataFrame([
+            {"symbol": "hk00700", "price": 340.0, "vol": 1000.0, "datetime": pd.Timestamp("2026-12-08 10:00:00"), "trading_date": pd.Timestamp("2026-12-08")}
+        ]),
+    )
+    tk = client.get("/ddb/ticks/hk00700?normalize_vol=true")
+    assert tk.status_code == 200 and tk.json()[0]["vol"] == 1000.0
+
+    async def fake_sync(**kw):
+        return {"rows_written": 5}
+
+    monkeypatch.setattr(server_mod, "async_save_capital_flow", fake_sync)
+    # 同步路由在注册表查找，测试未知数据集报错 404
+    assert client.post("/ddb/sync/unknown_ds").status_code == 404
+
+
 def test_indicators_single_and_batch(client):
     sets = client.get('/indicators/sh600000?indicators=MACD,KDJ,MA&count=5&params={"MA":{"period":3}}').json()
     assert len(sets) == 1 and len(sets[0]["bars"]) == 5

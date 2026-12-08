@@ -617,8 +617,55 @@ async def resolve_target_symbols(
     conn: Any,
     from_ddb_universe: bool,
     show_progress: bool = True,
+    markets: str | Sequence[str] | None = None,
+    symbols: str | Sequence[str] | None = None,
 ) -> list[str]:
-    """根据 ``data_types``（``stock/index/etf/other/all``）解析并去重目标标的列表。"""
+    """根据 ``symbols``、``markets`` 或 ``data_types`` 解析并去重目标标的列表。"""
+    if symbols is not None:
+        parsed = parse_symbols([symbols] if isinstance(symbols, str) else list(symbols))
+        return list(dict.fromkeys(s.text for s in parsed))
+
+    if markets is not None:
+        norm_markets, replace_all = _normalize_markets(markets)
+        query_markets = ["all"] if replace_all else norm_markets
+        df_uni = pd.DataFrame()
+        if from_ddb_universe:
+            df_uni = load_universe(None if replace_all else query_markets, config=cfg, session=conn)
+        if df_uni.empty:
+            if from_ddb_universe:
+                await async_save_universe(
+                    query_markets,
+                    full_names=True,
+                    config=cfg,
+                    td=client,
+                    session=conn,
+                    ensure_tables=True,
+                    show_progress=show_progress,
+                )
+                df_uni = load_universe(
+                    None if replace_all else query_markets, config=cfg, session=conn
+                )
+            else:
+                frames = [
+                    _universe_to_dataframe(
+                        await client.get_universe(None if m == ALL else m, full_names=False),
+                        channel_hint="cn" if m in ("sh", "sz", "bj") else None,
+                    )
+                    for m in query_markets
+                ]
+                df_uni = pd.concat(frames, ignore_index=True) if frames else _empty_universe_df()
+        raw_syms = [str(s).strip() for s in df_uni["symbol"].tolist() if str(s).strip()]
+        if other_codes:
+            raw_syms.extend(str(c).strip() for c in other_codes if str(c).strip())
+        out: list[str] = []
+        seen: set[str] = set()
+        for sym in raw_syms:
+            norm = parse_symbol(sym).text
+            if norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+        return out
+
     types_norm = normalize_data_types(data_types)
     need_universe = any(t in ("stock", "index", "etf", "all") for t in types_norm)
 
