@@ -316,7 +316,10 @@ async def async_save_financial_reports(
                             columns=list(FINANCIAL_FILE_COLUMNS),
                         )
                         append_dataframe(conn, db_path, files_tbl, meta_df)
-                    pbar.advance(1, rows=written)
+                        pbar.advance(1, rows=written)
+                    else:
+                        failures[inf.filename] = "解析结果为 0 条记录（上游返回空数据或无效财报）"
+                        pbar.advance(1, failed=1)
                 except Exception as exc:  # noqa: BLE001
                     failures[inf.filename] = str(exc)
                     pbar.advance(1, failed=1)

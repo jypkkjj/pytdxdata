@@ -31,7 +31,8 @@ class HealthEngine:
         self._score[server] = max(0.05, self._score[server] * self.FAIL_PENALTY)
         self._fail_streak[server] += 1
         if self._fail_streak[server] >= self.FAIL_STREAK_COOLDOWN:
-            self._cooldown_until[server] = time.monotonic() + self.COOLDOWN_SECONDS
+            streak_extra = min(3, max(0, self._fail_streak[server] - self.FAIL_STREAK_COOLDOWN))
+            self._cooldown_until[server] = time.monotonic() + self.COOLDOWN_SECONDS * (2**streak_extra)
 
     def observe_latency(self, server: str, latency: float) -> None:
         old = self._latency.get(server)

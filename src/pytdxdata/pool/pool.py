@@ -138,6 +138,7 @@ class DynamicPool:
             try:
                 pc = await self._new_conn(host)
             except Exception as e:
+                self.health.record_failure(host)
                 log.warning("初始连接失败 %s: %s", host, str(e)[:60])
                 continue
             async with self._lock:
@@ -236,7 +237,12 @@ class DynamicPool:
             self.stats.total = 0
 
     # ---------- 借还 ----------
-    async def acquire(self, timeout: float | None = 30.0) -> PooledConnection:
+    async def acquire(
+        self,
+        timeout: float | None = 30.0,
+        *,
+        avoid: set[str] | None = None,
+    ) -> PooledConnection:
         """借出一条连接。
 
         单连接约束下，池大小 = 服务器数 × per_server_cap。当并发请求超过池大小时，
@@ -248,7 +254,8 @@ class DynamicPool:
         acquire/release 全部被这个锁挡住——5 台坏节点能把整批任务拖慢十几秒。
         """
         deadline = None if timeout is None else (time.monotonic() + timeout)
-        avoid: set[str] = set()   # 本次 acquire 里已握手失败的主机，别再重复试
+        # 本次 acquire 内已握手失败或调用方显式跳过的主机，不再选中
+        local_avoid: set[str] = set(avoid or ())
         while True:
             if time.monotonic() < self._blackout_until:
                 raise PoolTimeoutError(
@@ -256,14 +263,25 @@ class DynamicPool:
             host = ""
             async with self._cond:
                 now = time.monotonic()
-                # 1. 优先借用空闲连接（跳过冷却中的服务器，避免反复选中坏节点）
+                # 1. 优先借用空闲连接（跳过冷却中和 avoid 中的服务器，避免反复选中坏节点）
+                skipped_idle: list[PooledConnection] = []
+                borrowed_idle: PooledConnection | None = None
                 while self._idle:
                     pc = self._idle.pop(0)
                     fresh = now - pc.last_used < self.idle_ttl
-                    if pc.alive and fresh and not self.health.in_cooldown(pc.host):
-                        self.stats.borrowed += 1
-                        return pc
-                    self._drop_locked(pc)
+                    if not pc.alive or not fresh:
+                        self._drop_locked(pc)
+                        continue
+                    if pc.host in local_avoid or self.health.in_cooldown(pc.host):
+                        skipped_idle.append(pc)
+                        continue
+                    borrowed_idle = pc
+                    break
+                if skipped_idle:
+                    self._idle = skipped_idle + self._idle
+                if borrowed_idle is not None:
+                    self.stats.borrowed += 1
+                    return borrowed_idle
 
                 # 2. 全坏场景下这里必须能退出：扩容失败分支会 continue，
                 #    没有这一行就会无限重试、永远不会抛 PoolTimeoutError。
@@ -272,21 +290,19 @@ class DynamicPool:
 
                 # 3. 可扩容 → 锁内**只预留槽位**
                 if self._total < self.max_size:
-                    host = self._next_available_server(avoid=avoid) or ""
+                    host = self._next_available_server(avoid=local_avoid) or ""
                     if not host:
-                        # 兜底：全部服务器都在冷却中，而池子未满 —— 此时等 release
-                        # 永远等不到（没人持有），只能挑最健康的一台顶着冷却重试
+                        # 兜底：全部未回避服务器都在冷却中 —— 若调用方指定了 avoid 则允许仅从其外重连
                         host = self._next_available_server(
-                            ignore_cooldown=True, avoid=avoid) or ""
+                            ignore_cooldown=True, avoid=local_avoid) or ""
                     if host:
                         self._reserve_locked(host)
-                    elif avoid and all(h in avoid for h in self.servers):
-                        # 本轮每台主机都握手失败过了 → 再等下去也不会有连接。
-                        # 同时熔断一小段时间，避免上层「逐只重试」把握手放大成
-                        # 成千上万次（实测 6000 标的能空转 60s+）。
-                        self._blackout_until = now + self.BLACKOUT_COOLDOWN
+                    elif local_avoid and all(h in local_avoid for h in self.servers):
+                        # 本轮每台主机都失败/回避过了 → 若未加外部 avoid 熔断，否则立刻返回不可用
+                        if not avoid:
+                            self._blackout_until = now + self.BLACKOUT_COOLDOWN
                         raise PoolTimeoutError(
-                            f"所有服务器均不可用（{len(avoid)} 台均已失败）")
+                            f"所有服务器均不可用（{len(local_avoid)} 台均已失败）")
 
                 if not host:
                     # 4. 池满/无可用服务器：排队等 release 唤醒（或超时）
@@ -305,7 +321,7 @@ class DynamicPool:
             try:
                 pc = await self._new_conn(host)
             except Exception as e:
-                avoid.add(host)
+                local_avoid.add(host)
                 async with self._cond:
                     self._unreserve_locked(host)
                     self._cond.notify_all()   # 槽位已回滚，唤醒排队者

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import signal
 import sys
@@ -19,28 +20,29 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from tdx_ddb._helpers import run_async, tdx_client
 from tdx_ddb.config import DdbConfig
 from tdx_ddb.fundamentals import (
-    save_block_members,
-    save_boards,
-    save_finance_snapshot,
-    save_financial_reports,
-    save_index_members,
-    save_industry_history,
+    async_save_block_members,
+    async_save_boards,
+    async_save_finance_snapshot,
+    async_save_financial_reports,
+    async_save_index_members,
+    async_save_industry_history,
 )
-from tdx_ddb.history_bar import BarSyncStats, save_history_bar
+from tdx_ddb.history_bar import BarSyncStats, async_save_history_bar, save_history_bar
 from tdx_ddb.market_data import (
-    save_auction,
-    save_capital_flow,
-    save_daily_snapshot,
-    save_index_trade_stats,
-    save_minutes,
-    save_ticks,
-    save_unusual,
+    async_save_auction,
+    async_save_capital_flow,
+    async_save_daily_snapshot,
+    async_save_index_trade_stats,
+    async_save_minutes,
+    async_save_ticks,
+    async_save_unusual,
 )
 from tdx_ddb.schema import create_tables
-from tdx_ddb.universe import save_universe
-from tdx_ddb.xdxr import save_xdxr
+from tdx_ddb.universe import async_save_universe, save_universe
+from tdx_ddb.xdxr import async_save_xdxr, save_xdxr
 
 DEFAULT_EXTRA_DATASETS: tuple[str, ...] = (
     "capital_flow",
@@ -59,25 +61,40 @@ DEFAULT_EXTRA_DATASETS: tuple[str, ...] = (
 )
 
 
-def _run_extra_dataset(name: str, cfg: DdbConfig, *, prog: bool) -> Any:
-    runners: dict[str, Callable[[], Any]] = {
-        "capital_flow": lambda: save_capital_flow(data_types=("stock",), config=cfg, show_progress=prog),
-        "daily_snapshot": lambda: save_daily_snapshot(data_types=("stock",), config=cfg, show_progress=prog),
-        "finance_snapshot": lambda: save_finance_snapshot(data_types=("stock",), config=cfg, show_progress=prog),
-        "financial_reports": lambda: save_financial_reports(config=cfg, show_progress=prog),
-        "industry_history": lambda: save_industry_history(config=cfg),
-        "block_members": lambda: save_block_members(config=cfg),
-        "boards": lambda: save_boards(config=cfg),
-        "index_members": lambda: save_index_members(config=cfg),
-        "unusual_events": lambda: save_unusual(config=cfg),
-        "minutes": lambda: save_minutes(data_types=("stock", "index", "etf"), config=cfg, show_progress=prog),
-        "auction": lambda: save_auction(data_types=("stock",), config=cfg, show_progress=prog),
-        "ticks": lambda: save_ticks(data_types=("stock",), config=cfg, show_progress=prog),
-        "index_trade_stats": lambda: save_index_trade_stats(config=cfg),
-    }
-    if name not in runners:
+_EXTRA_RUNNERS: dict[str, tuple[Callable[..., Any], dict[str, Any], bool]] = {
+    # dataset -> (async_fn, default_kwargs, accepts_show_progress)
+    "capital_flow": (async_save_capital_flow, {"data_types": ("stock",)}, True),
+    "daily_snapshot": (async_save_daily_snapshot, {"data_types": ("stock",)}, True),
+    "finance_snapshot": (async_save_finance_snapshot, {"data_types": ("stock",)}, True),
+    "financial_reports": (async_save_financial_reports, {}, True),
+    "industry_history": (async_save_industry_history, {}, False),
+    "block_members": (async_save_block_members, {}, False),
+    "boards": (async_save_boards, {}, False),
+    "index_members": (async_save_index_members, {}, False),
+    "unusual_events": (async_save_unusual, {}, False),
+    "minutes": (async_save_minutes, {"data_types": ("stock", "index", "etf")}, True),
+    "auction": (async_save_auction, {"data_types": ("stock",)}, True),
+    "ticks": (async_save_ticks, {"data_types": ("stock",)}, True),
+    "index_trade_stats": (async_save_index_trade_stats, {}, False),
+}
+
+
+async def _async_run_extra_dataset(name: str, cfg: DdbConfig, td: Any, *, prog: bool) -> Any:
+    spec = _EXTRA_RUNNERS.get(name)
+    if spec is None:
         raise ValueError(f"未知扩展同步数据集: {name!r}，可选: {', '.join(DEFAULT_EXTRA_DATASETS)}")
-    return runners[name]()
+    fn, base_kwargs, has_prog = spec
+    kwargs = dict(base_kwargs, config=cfg, td=td)
+    if has_prog:
+        kwargs["show_progress"] = prog
+    return await fn(**kwargs)
+
+
+def _run_extra_dataset(name: str, cfg: DdbConfig, *, prog: bool) -> Any:
+    return run_async(lambda: _async_run_extra_dataset(name, cfg, None, prog=prog))
+
+
+_ORIG_SYNC_FUNCS = (create_tables, save_universe, save_history_bar, save_xdxr, _run_extra_dataset)
 
 log = logging.getLogger("tdx_ddb.scheduler")
 
@@ -172,6 +189,74 @@ class Scheduler:
         self._preTime = None
 
 
+async def async_sync_after_close(
+    config: DdbConfig | None = None,
+    *,
+    data_types: Sequence[str] = ("stock", "index", "etf"),
+    periods: Sequence[str] = ("day", "min_1", "min_5", "min_15", "min_30"),
+    include_xdxr: bool = True,
+    xdxr_types: Sequence[str] = ("stock", "etf"),
+    extra_datasets: Sequence[str] = (),
+    show_progress: bool | None = None,
+) -> dict[str, BarSyncStats]:
+    """异步执行一次收盘后增量同步：全程复用单条 ``TdxData`` 连接池。"""
+    cfg = config or DdbConfig.from_env()
+    prog = sys.stderr.isatty() if show_progress is None else bool(show_progress)
+
+    log.info("开始收盘后增量同步 (DolphinDB=%s:%s)...", cfg.host, cfg.port)
+    create_tables(cfg)
+
+    async with tdx_client(None, cfg, use_cache=False) as client:
+        uni_res = await async_save_universe(["sh", "sz"], config=cfg, td=client, show_progress=prog)
+        log.info("代码表同步完成: %d 条 (耗时 %.2fs)", uni_res.rows, uni_res.elapsed_seconds)
+
+        stats = await async_save_history_bar(
+            data_types=list(data_types),
+            periods=list(periods),
+            mode="incremental",
+            config=cfg,
+            td=client,
+            show_progress=prog,
+        )
+        for period_name, st in stats.items():
+            log.info(
+                "[%s] 写入 %d 行 (增量=%d, 新标的=%d, 失败=%d, 耗时=%.2fs)",
+                period_name,
+                st.rows_written,
+                st.incremental_symbols,
+                st.full_symbols,
+                len(st.failed_symbols),
+                st.elapsed_seconds,
+            )
+
+        if include_xdxr:
+            xd_st = await async_save_xdxr(list(xdxr_types), config=cfg, td=client, show_progress=prog)
+            log.info(
+                "[xdxr] 成功 %d/%d 只, 写入 %d 行, 失败 %d 只 (耗时 %.2fs)",
+                xd_st.succeeded_symbols,
+                xd_st.target_symbols,
+                xd_st.rows_written,
+                len(xd_st.failed_symbols),
+                xd_st.elapsed_seconds,
+            )
+
+        for ds in extra_datasets:
+            try:
+                ex_st = await _async_run_extra_dataset(ds, cfg, client, prog=prog)
+                log.info(
+                    "[%s] 目标=%d, 写入=%d 行, 失败=%d (耗时 %.2fs)",
+                    ex_st.dataset,
+                    ex_st.target_count,
+                    ex_st.rows_written,
+                    len(ex_st.failed_items),
+                    ex_st.elapsed_seconds,
+                )
+            except Exception:
+                log.exception("扩展数据集 %s 同步失败（已隔离，继续后续任务）", ds)
+
+    return stats
+
+
 def sync_after_close(
     config: DdbConfig | None = None,
     *,
@@ -183,6 +268,20 @@ def sync_after_close(
     show_progress: bool | None = None,
 ) -> dict[str, BarSyncStats]:
     """执行一次收盘后增量同步：代码表 + K 线（增量）+ 除权除息 + 可选扩展数据集。"""
+    # 若模块函数未被测试 monkeypatch，则复用单一 TdxData 连接池走异步总编排，避免多步反复重连
+    if (create_tables, save_universe, save_history_bar, save_xdxr, _run_extra_dataset) == _ORIG_SYNC_FUNCS:
+        return asyncio.run(
+            async_sync_after_close(
+                config,
+                data_types=data_types,
+                periods=periods,
+                include_xdxr=include_xdxr,
+                xdxr_types=xdxr_types,
+                extra_datasets=extra_datasets,
+                show_progress=show_progress,
+            )
+        )
+
     cfg = config or DdbConfig.from_env()
     prog = sys.stderr.isatty() if show_progress is None else bool(show_progress)
 

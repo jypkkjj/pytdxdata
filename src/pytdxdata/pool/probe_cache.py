@@ -151,7 +151,7 @@ class ProbeCache:
         self._probers = dict(probers or _DEFAULT_PROBERS)
         self._today_fn = today_fn or (lambda: date.today().isoformat())
         self._lock = asyncio.Lock()
-        self._handled = False  # 本进程是否已处理过今日测速（含"已有缓存，跳过"）
+        self._handled_date: str | None = None  # 本进程已处理过测速的日期 YYYY-MM-DD（跨自然日自动重测）
         self._task: asyncio.Task | None = None
 
     # ---------- 路径与状态 ----------
@@ -174,7 +174,7 @@ class ProbeCache:
 
     def reset(self) -> None:
         """清除"本进程已处理"标记（仅供测试复用单例）。"""
-        self._handled = False
+        self._handled_date = None
 
     # ---------- 主入口 ----------
     async def ensure_probe(self, hosts: list[str] | None = None) -> None:
@@ -186,9 +186,10 @@ class ProbeCache:
           且必须通过 :func:`~pytdxdata.config.is_valid_host` 校验（挡住 mock 脏数据）。
         """
         async with self._lock:
-            if self._handled:
+            today = self.today()
+            if self._handled_date == today:
                 return
-            self._handled = True  # 先占位：并发调用方不必排队等网络
+            self._handled_date = today  # 先占位：同一日内并发调用方不必排队等网络
             if not self.needs_probe_today():
                 log.debug("当日测速缓存已存在，跳过测速: %s", self.cache_file())
                 return

@@ -363,3 +363,23 @@ async def test_pool_auto_probe_false_schedules_nothing(monkeypatch):
     await p.start()
     assert p._probe_task is None
     await p.close()
+
+
+async def test_ensure_probe_reruns_when_calendar_day_advances(tmp_path, monkeypatch):
+    """常驻调度进程跨零点进入新日期时，ensure_probe 应重新执行测速并更新缓存。"""
+    day = [TODAY]
+    calls: list = []
+    patch_candidates(monkeypatch, {"standard": ["1.1.1.1"], "mac": [], "ex": []})
+    pc = ProbeCache(
+        tmp_path / "c.json",
+        probers=fake_probers({"standard": {"1.1.1.1": 0.01}}, calls),
+        today_fn=lambda: day[0],
+    )
+    await pc.ensure_probe()
+    await pc.ensure_probe()
+    assert len(calls) == 1
+
+    day[0] = "2026-12-11"
+    await pc.ensure_probe()
+    assert len(calls) == 2
+    assert pc.read_cache()["date"] == "2026-12-11"

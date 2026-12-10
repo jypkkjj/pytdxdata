@@ -455,3 +455,157 @@ async def test_fetch_financial_dat_all_candidates_fail_returns_empty():
 
     with mock.patch.object(td, "get_file", new=fake):
         assert await td._fetch_financial_dat("gpcw20260331.zip") == b""
+
+
+@pytest.mark.asyncio
+async def test_download_sticky_standard_fails_over_empty_tdxfin_host(monkeypatch):
+    """仅有行情的节点对 tdxfin 返回空包时，应切换至可用节点并在单连接上完整拉取全部分块。"""
+    import time
+
+    from pytdxdata.pool import pool as pool_mod
+
+    dat = _valid_two_record_dat() * 2000  # > 30KB，触发多 chunk 下载
+    assert len(dat) > 30000
+    exec_hosts: list[tuple[str, int]] = []
+
+    class _FakeConn:
+        def __init__(self, host, port, timeout):
+            self.host = host
+            self.alive = True
+            self.last_used = time.monotonic()
+
+        async def connect(self):
+            return None
+
+        async def execute(self, cmd):
+            exec_hosts.append((self.host, cmd.start))
+            if self.host == "no_fin":
+                return b""
+            return dat[cmd.start : cmd.start + cmd.length]
+
+        async def close(self):
+            self.alive = False
+
+    monkeypatch.setattr(pool_mod, "TdxConnection", _FakeConn)
+    td = TdxData(
+        standard_servers=["no_fin", "has_fin"],
+        mac_servers=["has_fin"],
+        ex_servers=["has_fin"],
+        pool_min=0,
+        pool_max=4,
+        cache_dir=None,
+    )
+    td._std_pool.auto_probe = False
+    await td._std_pool.start()
+    try:
+        got = await td.get_file("tdxfin/gpcw20260331.dat")
+        assert got == dat
+        assert "no_fin" in td._tdxfin_unsupported_hosts
+        assert all(h == "has_fin" for h, _ in exec_hosts if h != "no_fin")
+        assert len([1 for h, _ in exec_hosts if h == "has_fin"]) >= 2
+    finally:
+        await td._std_pool.close()
+
+
+@pytest.mark.asyncio
+async def test_download_sticky_standard_retries_stale_connection(monkeypatch):
+    """仅有 1 台可用报表节点且旧连接中断时，应新建连接重试而非直接返回空字节。"""
+    import time
+
+    from pytdxdata.pool import pool as pool_mod
+
+    dat = _valid_two_record_dat()
+    attempt = 0
+
+    class _FlakyOnceConn:
+        def __init__(self, host, port, timeout):
+            self.host = host
+            self.alive = True
+            self.last_used = time.monotonic()
+
+        async def connect(self):
+            return None
+
+        async def execute(self, cmd):
+            nonlocal attempt
+            attempt += 1
+            if attempt == 1:
+                raise ConnectionResetError("stale socket")
+            return dat
+
+        async def close(self):
+            self.alive = False
+
+    monkeypatch.setattr(pool_mod, "TdxConnection", _FlakyOnceConn)
+    td = TdxData(
+        standard_servers=["has_fin"],
+        mac_servers=["has_fin"],
+        ex_servers=["has_fin"],
+        pool_min=0,
+        pool_max=2,
+        cache_dir=None,
+    )
+    td._std_pool.auto_probe = False
+    await td._std_pool.start()
+    try:
+        got = await td.get_file("tdxfin/gpcw20260930.dat")
+        assert got == dat
+        assert attempt == 2
+    finally:
+        await td._std_pool.close()
+
+
+@pytest.mark.asyncio
+async def test_download_sticky_standard_resumes_from_offset_on_same_host(monkeypatch):
+    """大文件分块中途超时断连时，应在同节点从断点 pos 续传而非丢弃重启。"""
+    import time
+
+    from pytdxdata.pool import pool as pool_mod
+
+    dat = _valid_two_record_dat() * 2000  # > 60KB
+    calls: list[tuple[str, int]] = []
+    did_drop = False
+
+    class _ResumeConn:
+        def __init__(self, host, port, timeout):
+            self.host = host
+            self.alive = True
+            self.last_used = time.monotonic()
+
+        async def connect(self):
+            return None
+
+        async def execute(self, cmd):
+            nonlocal did_drop
+            calls.append((self.host, cmd.start))
+            if self.host == "has_fin" and cmd.start == 30000 and not did_drop:
+                did_drop = True
+                raise TimeoutError("chunk 2 timeout")
+            return dat[cmd.start : cmd.start + cmd.length]
+
+        async def close(self):
+            self.alive = False
+
+    monkeypatch.setattr(pool_mod, "TdxConnection", _ResumeConn)
+    td = TdxData(
+        standard_servers=["has_fin", "other"],
+        mac_servers=["has_fin"],
+        ex_servers=["has_fin"],
+        pool_min=0,
+        pool_max=4,
+        cache_dir=None,
+    )
+    td._std_pool.auto_probe = False
+    await td._std_pool.start()
+    try:
+        # 优先锁定 has_fin
+        pc = await td._std_pool.acquire(avoid={"other"})
+        await td._std_pool.release(pc)
+        got = await td.get_file("tdxfin/gpcw20260930.dat")
+        assert got == dat
+        # pos=0 只应执行一次，断线后从 pos=30000 续传
+        assert [pos for _, pos in calls].count(0) == 1
+        assert [pos for _, pos in calls].count(30000) == 2
+        assert all(h == "has_fin" for h, _ in calls)
+    finally:
+        await td._std_pool.close()

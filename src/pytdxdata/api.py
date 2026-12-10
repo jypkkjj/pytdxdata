@@ -444,6 +444,8 @@ class TdxData:
         # K线偏移方向是**通道级属性**（不是每只标的的属性），首次探测后实例内复用：
         # 全市场 5,000 只各探 2 次往返 = 上万次请求，纯属浪费。
         self._kline_dir_cache: dict[str, bool] = {}
+        # 不提供 tdxfin/*.dat 报表的标准主机（如仅支持行情的节点对 0x06B9 静默返回空字节）
+        self._tdxfin_unsupported_hosts: set[str] = set()
 
         self.port = port
         self.timeout = timeout
@@ -994,20 +996,20 @@ class TdxData:
         """个股特征快照（当日/换手/活跃度等，仅 A股）。"""
         syms = parse_symbols(symbols)
         _reject_ex(syms, "个股特征快照")
-        out: list[SymbolSnapshot] = []
-        for sym in syms:
+
+        async def one(sym: Symbol) -> SymbolSnapshot | None:
             key = CacheKey("snapshot", sym.market, sym.code)
 
-            async def fetch(s: Symbol = sym) -> bytes:
-                rec = await self._execute_mac(MacSymbolInfoCmd(s.market, s.code))
+            async def fetch() -> bytes:
+                rec = await self._execute_mac(MacSymbolInfoCmd(sym.market, sym.code))
                 if rec is not None:
-                    rec.symbol = s.text
+                    rec.symbol = sym.text
                 return pack_payload(rec)
 
-            rec = unpack_payload(await self._cache.get_or_fetch(key, fetch))
-            if rec is not None:
-                out.append(rec)
-        return out
+            return unpack_payload(await self._cache.get_or_fetch(key, fetch))
+
+        parts = await asyncio.gather(*(one(s) for s in syms))
+        return [rec for rec in parts if rec is not None]
 
     @framed
     async def get_auction(self, symbols: str | Sequence[str]) -> list[AuctionItem]:
@@ -1916,19 +1918,21 @@ class TdxData:
         """财务快照（仅 A股）。无数据的标的会被跳过（原单标的接口返回 None）。"""
         syms = parse_symbols(symbols)
         _reject_ex(syms, "财务快照")
-        out: list[FinanceRecord] = []
-        for sym in syms:
+
+        async def one(sym: Symbol) -> FinanceRecord | None:
             key = CacheKey("finance", sym.market, sym.code)
 
-            async def fetch(s: Symbol = sym) -> bytes:
-                rec = await self._execute_standard(GetFinanceInfoCmd(s.market, s.code))
+            async def fetch() -> bytes:
+                rec = await self._execute_standard(GetFinanceInfoCmd(sym.market, sym.code))
                 return pack_payload(rec)
 
             rec = unpack_payload(await self._cache.get_or_fetch(key, fetch))
             if rec is not None:
                 rec.symbol = sym.text
-                out.append(rec)
-        return out
+            return rec
+
+        parts = await asyncio.gather(*(one(s) for s in syms))
+        return [rec for rec in parts if rec is not None]
 
     async def get_price_limits(self, symbol: str, name: str | None = None,
                                pre_close: float | None = None,
@@ -2477,18 +2481,116 @@ class TdxData:
             meta = await self._execute_standard(GetBlockInfoMetaCmd(base))
             if meta is None:
                 return b""
-            return await self._download(
-                self._execute_standard,
-                lambda pos, idx, n: GetBlockInfoCmd(base, pos, n), meta.size)
+            return await self._download_sticky_standard(
+                lambda pos, idx, n: GetBlockInfoCmd(base, pos, n),
+                meta.size,
+            )
         if low.startswith("tdx"):
-            return await self._download(
-                self._execute_standard,
-                lambda pos, idx, n: GetReportFileCmd(base, pos, n), 0)
+            # 部分仅行情节点（如 115.238.56.198）对 0x06B9 静默返回空字节，且跨连接分块会把文件截断：
+            # 同一文件全程绑定单条连接下载；若首块为空则切换支持报表文件的节点重试。
+            mark_unsupported = low.endswith(".dat") or low in {"tdxfin/gpcw.txt", "tdxhy.cfg"}
+            return await self._download_sticky_standard(
+                lambda pos, idx, n: GetReportFileCmd(base, pos, n),
+                0,
+                chunk=30000,
+                use_tdxfin_filter=True,
+                record_empty_as_unsupported=mark_unsupported,
+            )
         meta = await self._execute_mac(MacFileListCmd(base))
         size = meta.size if meta else 0
         return await self._download(
             self._execute_mac,
             lambda pos, idx, n: MacFileDownloadCmd(base, idx, pos, n), size)
+
+    async def _download_sticky_standard(
+        self,
+        make_cmd,
+        size: int = 0,
+        *,
+        chunk: int = 30000,
+        chunk_timeout: float = 12.0,
+        use_tdxfin_filter: bool = False,
+        record_empty_as_unsupported: bool = False,
+    ) -> bytes:
+        """在单个标准连接上连续下载全部分块；断线后在同节点从断点 ``pos`` 续传。"""
+        tried_empty: set[str] = set()
+        failed_counts: dict[str, int] = {}
+        total_hosts = max(1, len(self._std_servers))
+        # 对明确知道不支持 .zip 的路径最多试 2 次，避免每个报表包把全部不支持节点轮一遍
+        max_attempts = (
+            total_hosts * 2 + 4
+            if (record_empty_as_unsupported or not use_tdxfin_filter)
+            else min(total_hosts + 1, 3)
+        )
+        data = bytearray()
+        pos = 0
+        idx = 1
+        active_host: str | None = None
+        for _ in range(max_attempts):
+            if active_host is not None:
+                # 已有前半段字节：仅绑定同一节点从 pos 续传，避免不同服务器文件混拼
+                avoid = {h for h in self._std_servers if h != active_host}
+            else:
+                skip_bad = (
+                    self._tdxfin_unsupported_hosts
+                    if use_tdxfin_filter and len(self._tdxfin_unsupported_hosts) < total_hosts
+                    else set()
+                )
+                exhausted = {h for h, cnt in failed_counts.items() if cnt >= 2}
+                avoid = tried_empty | exhausted | skip_bad
+                if len(avoid) >= len(self._std_servers):
+                    avoid = tried_empty | exhausted
+                if len(avoid) >= len(self._std_servers):
+                    break
+            try:
+                pc = await self._std_pool.acquire(avoid=avoid)
+            except PoolTimeoutError:
+                break
+            conn_obj = getattr(pc, "conn", None)
+            orig_timeout = getattr(conn_obj, "timeout", None)
+            if isinstance(orig_timeout, (int, float)):
+                conn_obj.timeout = max(float(orig_timeout), chunk_timeout)
+            broken = False
+            finished = False
+            try:
+                while size <= 0 or pos < size:
+                    part = await pc.execute(make_cmd(pos, idx, chunk))
+                    if not part:
+                        finished = True
+                        break
+                    active_host = pc.host
+                    data.extend(part)
+                    pos += len(part)
+                    idx += 1
+                    if len(part) < chunk:
+                        finished = True
+                        break
+                else:
+                    finished = True
+            except Exception as exc:  # noqa: BLE001
+                broken = True
+                failed_counts[pc.host] = failed_counts.get(pc.host, 0) + 1
+                log.debug(
+                    "标准文件分块下载中断 (host=%s, pos=%d): %s",
+                    pc.host,
+                    pos,
+                    str(exc)[:80],
+                )
+                if active_host == pc.host and failed_counts[pc.host] >= 4:
+                    break
+                continue
+            finally:
+                if isinstance(orig_timeout, (int, float)):
+                    conn_obj.timeout = orig_timeout
+                await self._std_pool.release(pc, broken=broken)
+
+            if finished and data:
+                return bytes(data)
+            if not data:
+                tried_empty.add(pc.host)
+                if record_empty_as_unsupported:
+                    self._tdxfin_unsupported_hosts.add(pc.host)
+        return bytes(data) if data and active_host is not None and finished else b""
 
     async def _download(self, run, make_cmd, size: int, *,
                         chunk: int = 30000) -> bytes:
@@ -2563,6 +2665,7 @@ class TdxData:
         raw = str(filename).strip().replace("\\", "/")
         base = raw.rsplit("/", 1)[-1]
         stem = re.sub(r"\.(?:zip|dat)$", "", base, flags=re.IGNORECASE)
+        # 兼容索引声明的 .zip、服务器实际提供的未压缩 .dat 与调用方原样路径
         candidates = list(dict.fromkeys([
             f"tdxfin/{stem}.zip",
             f"tdxfin/{stem}.dat",

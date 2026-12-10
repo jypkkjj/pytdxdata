@@ -2,6 +2,21 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] - 2026-12-10
+
+### 修复与优化
+
+- **财报文件单连接粘滞下载与断点续传**（`src/pytdxdata/api.py`、`tdx_ddb/fundamentals.py`）：
+  - 新增 `_download_sticky_standard`（单块超时提升至 `12.0s`），解决仅支持行情的标准节点（如 `115.238.56.198`）对 `0x06B9`（`tdxfin/*`）静默返回空字节及跨连接切片导致的 `financial_reports` 写 `0` 行/半截截断问题；对返回空包的报表节点自动标记跳过，并在大文件中途断连时绑定原节点从断点 `pos` 续传。
+  - `async_save_financial_reports` 对有效大小的 `gpcw` 文件仍解析为 0 条记录时改为记录至 `failed_items` 并计入失败计数，不再静默上报 `failed=0`。
+- **连接池失败冷却与跨日重测修复**（`src/pytdxdata/pool/pool.py`、`src/pytdxdata/pool/health.py`、`src/pytdxdata/pool/probe_cache.py`）：
+  - `DynamicPool.start` 初始建连失败即刻调用 `health.record_failure`，避免后续并发 `acquire` 重复击打不可达主机，并为 `acquire()` 增加 `avoid` 参数；`HealthEngine` 连续失败改为指数退避冷却（`120s` 起步，最高 `8×`）。
+  - `ProbeCache` 由单次布尔标记改为按自然日 `_handled_date` 去重，确保常驻调度与服务端跨零点后自动触发当日重测刷新主机缓存。
+- **调度器共享连接池与批量快照/财务并发提速**（`tdx_ddb/scheduler.py`、`src/pytdxdata/api.py`）：
+  - 新增 `async_sync_after_close`，使 `sync_after_close` 在单轮运行中复用同一个 `TdxData` 连接池执行全量核心表与 `--extra` 数据集同步，避免分步反复建池。
+  - `TdxData.get_snapshot` 与 `TdxData.get_finance` 由逐只串行改为 `asyncio.gather` 连接池并发拉取。
+- **测试**：在 `tests/test_pool.py`、`tests/test_probe_cache.py`、`tests/test_codec_files.py` 与 `tests/test_tdx_ddb.py` 新增 5 项回归用例（对应测试套件 200 项用例全部通过）。
+
 ## [Unreleased] - 2026-12-08
 
 ### 功能

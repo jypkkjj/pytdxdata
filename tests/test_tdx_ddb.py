@@ -1311,6 +1311,19 @@ def test_extra_datasets_roundtrip_and_idempotency(fake_ddb: FakeDdbSession):
     rep_df = get_financial_reports("sz000001", config=cfg)
     assert rep_df["fields"].iloc[0] == [1.25, 2.5]
 
+    # 上游返回空记录时应计入 failed_items 而非静默成功
+    async def _empty_gpcw(fn):
+        return []
+
+    monkeypatch_td_empty = type(td)
+    orig_fn = monkeypatch_td_empty.get_financial_records_parsed
+    monkeypatch_td_empty.get_financial_records_parsed = staticmethod(_empty_gpcw)
+    try:
+        st_err = save_financial_reports(td=td, force=True, config=cfg, show_progress=False)
+        assert st_err.rows_written == 0 and "gpcw20260930.zip" in st_err.failed_items
+    finally:
+        monkeypatch_td_empty.get_financial_records_parsed = orig_fn
+
     save_industry_history(date="2026-12-08", td=td, config=cfg)
     assert get_industry_history("sz000001", trading_date="2026-12-08", config=cfg)["sw_industry"].iloc[0] == "S01"
 

@@ -118,3 +118,40 @@ async def test_pool_scale_down(fake_pool):
     await asyncio.sleep(0.3)  # 等 reaper 缩容
     assert fake_pool.stats.total <= total_before
     await fake_pool.close()
+
+
+@pytest.mark.asyncio
+async def test_pool_start_records_failure_for_unreachable_host(monkeypatch):
+    """start() 初始建连失败时立即写入 health 冷却，避免后续并发 acquire 重复打死节点。"""
+    import time
+
+    from pytdxdata.pool import pool as pool_mod
+
+    connect_attempts: list[str] = []
+
+    class _HalfDeadConn:
+        def __init__(self, host, port, timeout):
+            self.host = host
+            self.alive = True
+            self.last_used = time.monotonic()
+
+        async def connect(self):
+            connect_attempts.append(self.host)
+            if self.host == "dead":
+                raise ConnectionRefusedError("dead port")
+
+        async def execute(self, cmd):
+            return b""
+
+        async def close(self):
+            self.alive = False
+
+    monkeypatch.setattr(pool_mod, "TdxConnection", _HalfDeadConn)
+    pool = DynamicPool(["dead", "live"], min_size=2, max_size=2, per_server_cap=2, auto_probe=False)
+    await pool.start()
+    assert pool.health.in_cooldown("dead")
+    pc = await pool.acquire()
+    assert pc.host == "live"
+    assert connect_attempts.count("dead") == 1
+    await pool.release(pc)
+    await pool.close()

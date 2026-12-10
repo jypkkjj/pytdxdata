@@ -264,7 +264,7 @@ python -m tdx_ddb --no-progress bars --types stock --periods day
 # save_universe(sh/sz) -> save_history_bar(stock/index/etf, day/min_1/min_5/min_15/min_30) -> save_xdxr(stock/etf)）
 python -m tdx_ddb.scheduler
 # 追加推荐的轻量高价值 --extra 数据集（详见 3.3 节空间与耗时对比）
-python -m tdx_ddb.scheduler --extra capital_flow daily_snapshot finance_snapshot financial_reports industry_history boards index_members block_members unusual_events
+python -m tdx_ddb.scheduler --no-run-on-start --extra capital_flow daily_snapshot finance_snapshot financial_reports industry_history boards index_members block_members unusual_events
 # 或同步全部 13 类扩展数据集（注意全市场 ticks/minutes 体积与耗时较大）
 python -m tdx_ddb.scheduler --all-extra
 # 仅等待定时触发，或按需自定义时间 / 仅单次执行（适合系统 cron）
