@@ -49,6 +49,9 @@ def _read_servers_json() -> dict:
 def _load_ok_hosts(protocol: str, *, fast_only: bool = False) -> list[str]:
     """从 servers.json 加载 status=ok 且支持指定协议的服务器。
 
+    若条目包含实测明细 ``_per_proto``，则要求目标协议也在 ``_per_proto`` 中
+    （避免仅有 ex 可达的节点如 103.221.142.82 混入 standard/mac 冷启动列表）。
+
     fast_only=True 时只返回测速入池(fast_pool)的服务器（排名前N或延迟<阈值），
     用于动态连接池优先使用优质节点。
     """
@@ -57,6 +60,9 @@ def _load_ok_hosts(protocol: str, *, fast_only: bool = False) -> list[str]:
         if s.get("status") != "ok":
             continue
         if protocol not in s.get("protocols", []):
+            continue
+        per_proto = s.get("_per_proto")
+        if isinstance(per_proto, dict) and protocol not in per_proto:
             continue
         if fast_only and not s.get("fast_pool", False):
             continue

@@ -379,7 +379,7 @@ async def test_ensure_probe_reruns_when_calendar_day_advances(tmp_path, monkeypa
     await pc.ensure_probe()
     assert len(calls) == 1
 
-    day[0] = "2026-12-11"
+    day[0] = "2099-01-01"
     await pc.ensure_probe()
     assert len(calls) == 2
-    assert pc.read_cache()["date"] == "2026-12-11"
+    assert pc.read_cache()["date"] == "2099-01-01"

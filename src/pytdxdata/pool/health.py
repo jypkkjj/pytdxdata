@@ -54,9 +54,16 @@ class HealthEngine:
         return self.latency(server) / self.score(server)
 
     def rank(self, candidates: list[str]) -> list[str]:
-        """按 effective_latency 升序排序，冷却中的服务器排最后。"""
+        """按健康状态与延迟排序：正常低延迟优先，冷却或高连续失败数排最后。"""
         ok = [c for c in candidates if not self.in_cooldown(c)]
         bad = [c for c in candidates if self.in_cooldown(c)]
-        ok.sort(key=self.effective_latency)
-        bad.sort(key=self.effective_latency)
+        ok.sort(key=lambda s: (self._fail_streak.get(s, 0), self.effective_latency(s), -self.score(s)))
+        bad.sort(
+            key=lambda s: (
+                self._fail_streak.get(s, 0),
+                self._cooldown_until.get(s, 0.0),
+                self.effective_latency(s),
+                -self.score(s),
+            )
+        )
         return ok + bad

@@ -46,13 +46,15 @@ class PooledConnection:
     server 是 host 的别名（兼容历史调用）。
     """
 
-    __slots__ = ("conn", "host", "server", "last_used", "alive")
+    __slots__ = ("conn", "host", "server", "last_used", "borrowed_at", "alive")
 
     def __init__(self, conn, host: str) -> None:
         self.conn = conn
         self.host = host
         self.server = host  # 别名
-        self.last_used = time.monotonic()
+        now = time.monotonic()
+        self.last_used = now
+        self.borrowed_at = now
         self.alive = True
 
     async def execute(self, cmd):
@@ -136,7 +138,9 @@ class DynamicPool:
             if self._total >= self.max_size:
                 break
             try:
+                t0 = time.monotonic()
                 pc = await self._new_conn(host)
+                self.health.record_success(host, latency=max(0.001, time.monotonic() - t0))
             except Exception as e:
                 self.health.record_failure(host)
                 log.warning("初始连接失败 %s: %s", host, str(e)[:60])
@@ -280,6 +284,7 @@ class DynamicPool:
                 if skipped_idle:
                     self._idle = skipped_idle + self._idle
                 if borrowed_idle is not None:
+                    borrowed_idle.borrowed_at = now
                     self.stats.borrowed += 1
                     return borrowed_idle
 
@@ -292,9 +297,16 @@ class DynamicPool:
                 if self._total < self.max_size:
                     host = self._next_available_server(avoid=local_avoid) or ""
                     if not host:
-                        # 兜底：全部未回避服务器都在冷却中 —— 若调用方指定了 avoid 则允许仅从其外重连
-                        host = self._next_available_server(
-                            ignore_cooldown=True, avoid=local_avoid) or ""
+                        # 仅当没有任何活跃连接可等待 release 时，才允许顶着冷却兜底重试；
+                        # 只要有可用节点正持连接运行（只是达到 per_server_cap），应排队等 release 唤醒，
+                        # 避免并发超额时反复惊群冲击冷却中的死节点。
+                        has_inflight = any(
+                            cnt > 0 and h not in local_avoid
+                            for h, cnt in self._server_count.items()
+                        )
+                        if not has_inflight:
+                            host = self._next_available_server(
+                                ignore_cooldown=True, avoid=local_avoid) or ""
                     if host:
                         self._reserve_locked(host)
                     elif local_avoid and all(h in local_avoid for h in self.servers):
@@ -318,14 +330,15 @@ class DynamicPool:
                     continue
 
             # ---- 锁外建连：失败只影响本次请求，不冻结其它协程 ----
+            t_conn = time.monotonic()
             try:
                 pc = await self._new_conn(host)
             except Exception as e:
                 local_avoid.add(host)
+                self.health.record_failure(host)
                 async with self._cond:
                     self._unreserve_locked(host)
                     self._cond.notify_all()   # 槽位已回滚，唤醒排队者
-                self.health.record_failure(host)
                 log.warning("扩容连接失败 %s: %s", host, str(e)[:60])
                 continue
             if self._closed:
@@ -335,6 +348,9 @@ class DynamicPool:
                     self._cond.notify_all()
                 raise PoolTimeoutError("连接池已关闭")
             # 槽位已在锁内预留，这里只补登记，不重复计数
+            now_ok = time.monotonic()
+            pc.borrowed_at = now_ok
+            self.health.record_success(host, latency=max(0.001, now_ok - t_conn))
             self._conns.add(pc)
             self.stats.created += 1
             self.stats.borrowed += 1
@@ -362,7 +378,7 @@ class DynamicPool:
                 continue
             if self._server_count.get(h, 0) < self.per_server_cap:
                 return h
-        # 2. 兜底：仅从「未冷却」的已占用服务器里随机复用（避免反复打坏服务器）
+        # 2. 兜底：仅从「未冷却」的已占用服务器里随机复用（单活节点故障切换场景下仍可扩容）
         alive = [
             h for h in ranked
             if (ignore_cooldown or not self.health.in_cooldown(h))
@@ -427,7 +443,8 @@ class DynamicPool:
                 self.health.record_failure(pc.host)
                 self._drop_locked(pc)
             else:
-                self.health.record_success(pc.host)
+                req_lat = max(0.001, time.monotonic() - getattr(pc, "borrowed_at", pc.last_used))
+                self.health.record_success(pc.host, latency=req_lat)
                 if not self._closed and pc.alive:
                     self._idle.append(pc)
             self._cond.notify_all()
