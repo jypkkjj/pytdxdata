@@ -112,6 +112,7 @@ class DynamicPool:
         self._idle: list[PooledConnection] = []
         self._conns: set[PooledConnection] = set()
         self._server_count: dict[str, int] = {}  # 每服务器已建立连接数
+        self._verified_hosts: set[str] = set()   # 本池内至少成功建连过一次的主机
         self._total = 0
         self._closed = False
         self._started = False
@@ -140,8 +141,10 @@ class DynamicPool:
             try:
                 t0 = time.monotonic()
                 pc = await self._new_conn(host)
+                self._verified_hosts.add(host)
                 self.health.record_success(host, latency=max(0.001, time.monotonic() - t0))
             except Exception as e:
+                self._verified_hosts.discard(host)
                 self.health.record_failure(host)
                 log.warning("初始连接失败 %s: %s", host, str(e)[:60])
                 continue
@@ -335,6 +338,7 @@ class DynamicPool:
                 pc = await self._new_conn(host)
             except Exception as e:
                 local_avoid.add(host)
+                self._verified_hosts.discard(host)
                 self.health.record_failure(host)
                 async with self._cond:
                     self._unreserve_locked(host)
@@ -350,6 +354,7 @@ class DynamicPool:
             # 槽位已在锁内预留，这里只补登记，不重复计数
             now_ok = time.monotonic()
             pc.borrowed_at = now_ok
+            self._verified_hosts.add(host)
             self.health.record_success(host, latency=max(0.001, now_ok - t_conn))
             self._conns.add(pc)
             self.stats.created += 1
@@ -367,21 +372,26 @@ class DynamicPool:
                 break
         return out
 
+    def _host_conn_limit(self, host: str) -> int:
+        """未验证主机只允许 1 条探针建连，验证连通后再放开到 ``per_server_cap``，避免并发扩容时多协程同时撞死节点。"""
+        return self.per_server_cap if host in self._verified_hosts else 1
+
     def _next_available_server(self, *, ignore_cooldown: bool = False,
                                avoid: set[str] | None = None) -> str | None:
         """挑一台主机（``avoid`` 里的跳过，用于同一次 acquire 内不重复试错）。"""
         avoid = avoid or set()
         ranked = self.health.rank([h for h in self.servers if h not in avoid])
-        # 1. 优先选未冷却且未达并发上限的服务器
+        # 1. 优先选未冷却且未达当前可用并发上限的服务器
         for h in ranked:
             if self.health.in_cooldown(h) and not ignore_cooldown:
                 continue
-            if self._server_count.get(h, 0) < self.per_server_cap:
+            if self._server_count.get(h, 0) < self._host_conn_limit(h):
                 return h
-        # 2. 兜底：仅从「未冷却」的已占用服务器里随机复用（单活节点故障切换场景下仍可扩容）
+        # 2. 兜底：仅从「已验证且未冷却」的已占用服务器里随机复用（单活节点故障切换场景下仍可扩容）
         alive = [
             h for h in ranked
-            if (ignore_cooldown or not self.health.in_cooldown(h))
+            if h in self._verified_hosts
+            and (ignore_cooldown or not self.health.in_cooldown(h))
             and self._server_count.get(h, 0) > 0
         ]
         return random.choice(alive) if alive else None

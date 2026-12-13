@@ -234,3 +234,44 @@ def test_load_ok_hosts_respects_per_proto(monkeypatch):
     assert cfg_mod._load_ok_hosts("standard", fast_only=True) == ["103.251.85.94"]
     assert cfg_mod._load_ok_hosts("mac", fast_only=True) == ["103.251.85.94"]
     assert cfg_mod._load_ok_hosts("ex") == ["103.221.142.82"]
+
+
+@pytest.mark.asyncio
+async def test_pool_unverified_dead_host_probed_once_under_concurrency(monkeypatch):
+    """per_server_cap=4 且并发借连时，未验证的坏主机只应被尝试建连 1 次而非并发打 4 次。"""
+    import time
+
+    from pytdxdata.pool import pool as pool_mod
+
+    connect_counts: dict[str, int] = {"dead1": 0, "live1": 0}
+
+    class _Conn:
+        def __init__(self, host, port, timeout):
+            self.host = host
+            self.alive = True
+            self.last_used = time.monotonic()
+
+        async def connect(self):
+            connect_counts[self.host] += 1
+            await asyncio.sleep(0.02)
+            if self.host == "dead1":
+                raise ConnectionRefusedError("closed")
+
+        async def execute(self, cmd):
+            return b""
+
+        async def close(self):
+            self.alive = False
+
+    monkeypatch.setattr(pool_mod, "TdxConnection", _Conn)
+    pool = DynamicPool(["dead1", "live1"], min_size=1, max_size=8, per_server_cap=4, auto_probe=False)
+    # 模拟 start() 仅连 live1 后再新增 dead1，并发借 4 个连接
+    pool.servers = ["live1"]
+    await pool.start()
+    pool.servers = ["dead1", "live1"]
+    pcs = await asyncio.gather(*(pool.acquire() for _ in range(4)))
+    assert all(pc.host == "live1" for pc in pcs)
+    assert connect_counts["dead1"] <= 1
+    for pc in pcs:
+        await pool.release(pc)
+    await pool.close()

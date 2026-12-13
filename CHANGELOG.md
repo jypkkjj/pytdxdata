@@ -2,6 +2,17 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] - 2026-12-13
+
+### 修复与优化
+
+- **连接池惊群重试、冷启动过滤与并发探针控制**（`src/pytdxdata/config.py`、`src/pytdxdata/pool/pool.py`、`src/pytdxdata/pool/health.py`）：
+  - `_load_ok_hosts` 在读取 `servers.json` 时同步校验 `_per_proto` 实测协议支持（防止仅有 `ex` 可达的节点如 `103.221.142.82` 混入 `standard`/`mac` 冷启动池）。
+  - `DynamicPool` 在 `start()`、`acquire()` 与 `release()` 中向 `HealthEngine` 回传实测建连/请求耗时；`HealthEngine.rank` 改为按 `(fail_streak, effective_latency, -score)` 综合排序，高失败次数死节点不再与健康节点并列。
+  - `DynamicPool.acquire` 在仍有活跃节点持连接运行时排队等待 `release()` 唤醒，不再盲目触发 `ignore_cooldown=True` 击打冷却中的死节点。
+  - 新增 `_verified_hosts` 与 `_host_conn_limit` 单探针门槛：未成功建连验证过（或建连失败后失去验证标记）的主机并发上限收紧为 `1`，连通后再放开至 `per_server_cap`，避免晚间维护端口下线时 `200` 路并发对单台死节点同时撞满 4 次。
+- **测试**：在 `tests/test_pool.py` 新增并发等待、`_per_proto` 过滤与单探针防惊群 3 项回归用例（相关回归套件 209 项用例全部通过），并修正 `tests/test_probe_cache.py` 跨日测试日期。
+
 ## [Unreleased] - 2026-12-10
 
 ### 修复与优化
