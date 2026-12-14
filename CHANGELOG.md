@@ -2,6 +2,17 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] - 2026-12-14
+
+### 修复与优化
+
+- **消除单节点场景 `acquire_many` 30s 自锁与分页静默丢页**（`src/pytdxdata/pool/pool.py`、`src/pytdxdata/scheduler/paginator.py`、`src/pytdxdata/api.py`）：
+  - `DynamicPool.acquire` 新增 `wait` 与 `strict_cap` 控制；`acquire_many` 在获得首条连接后改用 `acquire(wait=False, strict_cap=True)`，拿满真实并发配额后立即返回执行，消除单标准服务器场景每批 200 只标的持锁自等 30 秒导致的 20+ 分钟拖慢。
+  - 修复 `has_real_inflight` 将 `_idle` 闲置冷却连接误判为在途借出导致的 30 秒死等；全员冷却且无在途借出时直接复用现成 `cooled_idle` 连接。
+  - `Paginator._worker` 退出即刻归还持有连接并在收尾补页前排空释放全部 `slots`，放宽重试取连超时至 `max(5.0, pool.timeout * 2)`；当 `strict=True` 且仍有未取回的低偏移页时改为抛 `PoolTimeoutError`，不再静默留空。
+  - `_bulk_bars` 在少连接池（`len(held) <= 4`）下将流水线深度收敛为 `min(pipeline, 16)` 并放宽 `execute_pipeline` 超时至 `max(timeout * 2, 12.0)`，减少单节点误判超时退化。
+- **测试**：在 `tests/test_pool.py`、`tests/test_api.py` 与 `tests/test_failover.py` 新增 4 项回归用例（对应套件 229 项用例全部通过）。
+
 ## [Unreleased] - 2026-12-13
 
 ### 修复与优化

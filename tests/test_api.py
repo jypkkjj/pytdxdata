@@ -108,6 +108,28 @@ async def test_paginator_strict_false():
     assert len(result) == 1600  # 第0页留空，1-2页成功
 
 
+@pytest.mark.asyncio
+async def test_paginator_strict_raises_when_retry_acquire_fails():
+    """重试获取连接超时导致仍有页未取到时，strict=True 应抛 PoolTimeoutError 而非静默缺页。"""
+    from pytdxdata.pool.pool import PoolTimeoutError
+
+    class _FailAcquirePool:
+        timeout = 3.0
+
+        async def acquire_many(self, n):
+            return [FakePoolConn(1600, 800, fail_pages={0, 800})]
+
+        async def acquire(self, *, timeout=None):
+            raise PoolTimeoutError("timeout")
+
+        async def release(self, pc, *, broken=False):
+            return None
+
+    pag = Paginator(_FailAcquirePool(), concurrency=1, retries=1, strict=True)  # type: ignore[arg-type]
+    with pytest.raises(PoolTimeoutError):
+        await pag.fetch_all(lambda s, c: (s, c), PageSpec(page_size=800, total=1600))
+
+
 # ---------- TdxData 统一接口 ----------
 
 class FakeApiConn:

@@ -113,6 +113,11 @@ class Paginator:
                 for wid in range(k)
             ]
             await asyncio.gather(*workers)
+            # 先归还 worker 持有连接再进收尾补页，避免已退出 worker 占用单服务器 cap 导致补页自等超时
+            for s in slots:
+                if s.pc is not None:
+                    pc, s.pc = s.pc, None
+                    await self.pool.release(pc)
             # 清理已被短页截断的高偏移页，只补可能遗漏的低偏移页
             leftover = deque(item for item in leftover if not eof.beyond(item[0]))
             # 收尾补页：所有 worker 都退出后 leftover 里可能还剩页（连接全坏时会
@@ -150,6 +155,10 @@ class Paginator:
                     break
             remaining = [item for item in leftover if not eof.beyond(item[0])]
             if remaining:
+                if self.strict:
+                    raise PoolTimeoutError(
+                        f"分页调度：{len(remaining)} 页最终未取到（strict=True）"
+                    )
                 log.warning("分页调度：%d 页最终未取到（strict=False 留空）", len(remaining))
         finally:
             for s in slots:
@@ -215,6 +224,9 @@ class Paginator:
             if rest:
                 async with q_lock:
                     leftover.extendleft(reversed(rest))
+            if slot.pc is not None:
+                pc, slot.pc = slot.pc, None
+                await self.pool.release(pc)
 
     async def _fetch_one(self, slot: _Slot, cmd, page_size: int):
         """单页拉取，失败换连接重试。
@@ -235,8 +247,11 @@ class Paginator:
                         raise
                     log.warning("分页拉取失败(strict=False留空): %s", e)
                     return None, False
+                retry_timeout = max(
+                    5.0, float(getattr(self.pool, "timeout", 3.0) or 3.0) * 2
+                )
                 try:
-                    slot.pc = await self.pool.acquire(timeout=3.0)
+                    slot.pc = await self.pool.acquire(timeout=retry_timeout)
                 except PoolTimeoutError:
                     log.warning("分页重试获取连接失败，跳过该页: %s", e)
                     return None, False

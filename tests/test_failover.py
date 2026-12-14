@@ -349,3 +349,42 @@ async def test_paginator_short_page_does_not_abort_smaller_offsets():
     spec = PageSpec(page_size=100, total=800, stop_when_short=True)
     got = await pag.fetch_all(lambda s, c: (s, c), spec)
     assert got == list(range(350))
+
+
+@pytest.mark.asyncio
+async def test_paginator_releases_finished_worker_slots_before_tail_repair():
+    """先退出 worker 应立即归还连接，避免尾部补页时因单服务器 cap 被占而死等超时。"""
+
+    class _CappedPool:
+        timeout = 1.0
+
+        def __init__(self) -> None:
+            self.active = 0
+            self.cap = 2
+            self.conns = [_PageConn(die_after=1), _PageConn()]
+
+        async def acquire_many(self, n):
+            got = self.conns[: min(n, self.cap)]
+            self.active = len(got)
+            return got
+
+        async def acquire(self, *, timeout=None):
+            # 当 active < cap 时才借出成功，若先退出的 worker 没归还连接这里会永远抛 PoolTimeoutError
+            if self.active >= self.cap:
+                raise PoolTimeoutError("cap full")
+            self.active += 1
+            return _PageConn()
+
+        async def release(self, pc, *, broken=False):
+            self.active = max(0, self.active - 1)
+
+    pool = _CappedPool()
+    # retries=1：worker 0 在第 2 页失败并 release(broken=True) 后，若同时 worker 1 还在跑（cap=1 占满），
+    # 此时 retry acquire 失败、worker 0 退出并把剩余页交给 leftover；
+    # worker 1 完结并归还后 active 降为 0，尾部补页 acquire() 即可成功取回全部页
+    pool.cap = 1
+    pool.conns = [_PageConn(die_after=1)]
+    pag = Paginator(pool, concurrency=1, retries=1, strict=True)  # type: ignore[arg-type]
+    got = await pag.fetch_all(lambda s, c: (s, c), PageSpec(page_size=100, total=300))
+    assert len(got) == 300
+    assert pool.active == 0

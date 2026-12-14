@@ -249,6 +249,8 @@ class DynamicPool:
         timeout: float | None = 30.0,
         *,
         avoid: set[str] | None = None,
+        wait: bool = True,
+        strict_cap: bool = False,
     ) -> PooledConnection:
         """借出一条连接。
 
@@ -256,9 +258,8 @@ class DynamicPool:
         超额协程在此**排队等待**（基于 Condition），待其他协程 release 后被唤醒，
         而非立即超时放弃。默认 timeout=30s 防止在坏服务器场景下永久挂起。
 
-        **建连在池锁之外**：锁内只预留槽位，TCP 握手 + 探针放到锁外做。否则
-        一台坏服务器握手超时（最长 ``self.timeout``）期间，所有其它协程的
-        acquire/release 全部被这个锁挡住——5 台坏节点能把整批任务拖慢十几秒。
+        ``wait=False`` / ``strict_cap=True`` 供 :meth:`acquire_many` 在已持有一批连接时
+        按各主机实际配额非阻塞补齐并发度，避免持锁自等 30 秒。
         """
         deadline = None if timeout is None else (time.monotonic() + timeout)
         # 本次 acquire 内已握手失败或调用方显式跳过的主机，不再选中
@@ -272,6 +273,7 @@ class DynamicPool:
                 now = time.monotonic()
                 # 1. 优先借用空闲连接（跳过冷却中和 avoid 中的服务器，避免反复选中坏节点）
                 skipped_idle: list[PooledConnection] = []
+                cooled_idle: list[PooledConnection] = []
                 borrowed_idle: PooledConnection | None = None
                 while self._idle:
                     pc = self._idle.pop(0)
@@ -279,13 +281,16 @@ class DynamicPool:
                     if not pc.alive or not fresh:
                         self._drop_locked(pc)
                         continue
-                    if pc.host in local_avoid or self.health.in_cooldown(pc.host):
+                    if pc.host in local_avoid:
                         skipped_idle.append(pc)
+                        continue
+                    if self.health.in_cooldown(pc.host):
+                        cooled_idle.append(pc)
                         continue
                     borrowed_idle = pc
                     break
-                if skipped_idle:
-                    self._idle = skipped_idle + self._idle
+                if skipped_idle or cooled_idle:
+                    self._idle = skipped_idle + cooled_idle + self._idle
                 if borrowed_idle is not None:
                     borrowed_idle.borrowed_at = now
                     self.stats.borrowed += 1
@@ -298,18 +303,31 @@ class DynamicPool:
 
                 # 3. 可扩容 → 锁内**只预留槽位**
                 if self._total < self.max_size:
-                    host = self._next_available_server(avoid=local_avoid) or ""
-                    if not host:
-                        # 仅当没有任何活跃连接可等待 release 时，才允许顶着冷却兜底重试；
-                        # 只要有可用节点正持连接运行（只是达到 per_server_cap），应排队等 release 唤醒，
-                        # 避免并发超额时反复惊群冲击冷却中的死节点。
-                        has_inflight = any(
-                            cnt > 0 and h not in local_avoid
+                    host = self._next_available_server(
+                        avoid=local_avoid, strict_cap=strict_cap
+                    ) or ""
+                    if not host and wait:
+                        # 仅统计真正处于「已借出或建连中」的在途槽位（排除安静躺在 _idle 里的冷却连接），
+                        # 否则 borrowed==0 但 _idle 里有一条冷却连接时，has_inflight 会误判为真，
+                        # 导致无人会调用 release() 唤醒 _cond.wait()、白白卡死 30 秒。
+                        idle_by_host: dict[str, int] = {}
+                        for ipc in self._idle:
+                            idle_by_host[ipc.host] = idle_by_host.get(ipc.host, 0) + 1
+                        has_real_inflight = any(
+                            cnt > idle_by_host.get(h, 0) and h not in local_avoid
                             for h, cnt in self._server_count.items()
                         )
-                        if not has_inflight:
+                        if not has_real_inflight:
+                            if cooled_idle:
+                                # 无在途连接且非 avoid 节点均已冷却：直接复用现成空闲冷却连接，免去重连握手
+                                chosen = cooled_idle[0]
+                                self._idle.remove(chosen)
+                                chosen.borrowed_at = now
+                                self.stats.borrowed += 1
+                                return chosen
                             host = self._next_available_server(
-                                ignore_cooldown=True, avoid=local_avoid) or ""
+                                ignore_cooldown=True, avoid=local_avoid, strict_cap=strict_cap
+                            ) or ""
                     if host:
                         self._reserve_locked(host)
                     elif local_avoid and all(h in local_avoid for h in self.servers):
@@ -320,6 +338,8 @@ class DynamicPool:
                             f"所有服务器均不可用（{len(local_avoid)} 台均已失败）")
 
                 if not host:
+                    if not wait:
+                        raise PoolTimeoutError("连接池当前已无更多立即扩展槽位")
                     # 4. 池满/无可用服务器：排队等 release 唤醒（或超时）
                     remaining = None if deadline is None else deadline - now
                     try:
@@ -363,11 +383,14 @@ class DynamicPool:
             return pc
 
     async def acquire_many(self, k: int) -> list[PooledConnection]:
-        """批量借出 k 个连接（分页并发用），超额请求排队等待不丢。"""
+        """批量借出至多 k 个连接（分页/流水线并发用）：首连阻塞获取，其余按真实并发配额非阻塞补齐。"""
         out: list[PooledConnection] = []
         for _ in range(k):
             try:
-                out.append(await self.acquire())
+                if not out:
+                    out.append(await self.acquire())
+                else:
+                    out.append(await self.acquire(wait=False, strict_cap=True))
             except PoolTimeoutError:
                 break
         return out
@@ -377,7 +400,8 @@ class DynamicPool:
         return self.per_server_cap if host in self._verified_hosts else 1
 
     def _next_available_server(self, *, ignore_cooldown: bool = False,
-                               avoid: set[str] | None = None) -> str | None:
+                               avoid: set[str] | None = None,
+                               strict_cap: bool = False) -> str | None:
         """挑一台主机（``avoid`` 里的跳过，用于同一次 acquire 内不重复试错）。"""
         avoid = avoid or set()
         ranked = self.health.rank([h for h in self.servers if h not in avoid])
@@ -387,6 +411,8 @@ class DynamicPool:
                 continue
             if self._server_count.get(h, 0) < self._host_conn_limit(h):
                 return h
+        if strict_cap:
+            return None
         # 2. 兜底：仅从「已验证且未冷却」的已占用服务器里随机复用（单活节点故障切换场景下仍可扩容）
         alive = [
             h for h in ranked

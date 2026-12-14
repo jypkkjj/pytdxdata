@@ -1205,6 +1205,10 @@ class TdxData:
         if not held:
             return {}
 
+        # 单机少连接场景下收缩单批流水线深度并放宽流水线超时，避免单台节点超 6s 误断链退化
+        eff_pipe = min(pipeline, 16) if len(held) <= 4 else pipeline
+        pipe_timeout = max(float(getattr(pool, "timeout", self.timeout)) * 2, 12.0)
+
         by_text = {s.text: s for s in syms}
         acc: dict[str, list[SecurityBar]] = {}
         retry: dict[str, Symbol] = {}
@@ -1215,11 +1219,11 @@ class TdxData:
             try:
                 while tasks:
                     batch: list[tuple[Symbol, int, int]] = []
-                    while tasks and len(batch) < pipeline:
+                    while tasks and len(batch) < eff_pipe:
                         batch.append(tasks.popleft())
                     cmds = [make_cmd(s, o, c) for s, o, c in batch]
                     try:
-                        res = await pc.execute_pipeline(cmds)
+                        res = await pc.execute_pipeline(cmds, timeout=pipe_timeout)
                     except Exception:
                         # 流水线中途失败 = 响应流已错配，连接作废。
                         # 这一批**立刻放回队首**：其它健康连接会马上接手，

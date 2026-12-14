@@ -275,3 +275,77 @@ async def test_pool_unverified_dead_host_probed_once_under_concurrency(monkeypat
     for pc in pcs:
         await pool.release(pc)
     await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_pool_acquire_many_single_server_does_not_deadlock_waiting_self(monkeypatch):
+    """单台主机 per_server_cap=4 而 acquire_many(8) 时，应立刻返回 4 条，而非持有前 4 条并自等 30 秒。"""
+    import time
+
+    from pytdxdata.pool import pool as pool_mod
+
+    class _FastConn:
+        def __init__(self, host, port, timeout):
+            self.host = host
+            self.alive = True
+            self.last_used = time.monotonic()
+
+        async def connect(self):
+            return None
+
+        async def execute(self, cmd):
+            return b""
+
+        async def close(self):
+            self.alive = False
+
+    monkeypatch.setattr(pool_mod, "TdxConnection", _FastConn)
+    pool = DynamicPool(["only1"], min_size=1, max_size=24, per_server_cap=4, auto_probe=False)
+    await pool.start()
+    t0 = time.monotonic()
+    pcs = await pool.acquire_many(8)
+    elapsed = time.monotonic() - t0
+    assert len(pcs) == 4
+    assert elapsed < 0.5, f"acquire_many 发生了持锁自等 ({elapsed:.2f}s)"
+    for pc in pcs:
+        await pool.release(pc)
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_pool_reuses_cooled_idle_when_no_inflight_borrowers(monkeypatch):
+    """单主机在途失效进入冷却且另有一条空闲连接躺在 _idle 时，新借连不应误判为有在途连接而死等 30 秒。"""
+    import time
+
+    from pytdxdata.pool import pool as pool_mod
+
+    class _FastConn:
+        def __init__(self, host, port, timeout):
+            self.host = host
+            self.alive = True
+            self.last_used = time.monotonic()
+
+        async def connect(self):
+            return None
+
+        async def execute(self, cmd):
+            return b""
+
+        async def close(self):
+            self.alive = False
+
+    monkeypatch.setattr(pool_mod, "TdxConnection", _FastConn)
+    pool = DynamicPool(["only1"], min_size=2, max_size=4, per_server_cap=4, auto_probe=False)
+    await pool.start()
+    # 借出一条并标记 broken=True 归还，使 only1 进入冷却，此时还剩 1 条空闲连接在 _idle 且 borrowed==0
+    bad = await pool.acquire()
+    await pool.release(bad, broken=True)
+    assert pool.health.in_cooldown("only1")
+    assert pool.idle_count == 1 and pool.stats.borrowed == 0
+
+    t0 = time.monotonic()
+    pc = await pool.acquire(timeout=1.0)
+    assert time.monotonic() - t0 < 0.2
+    assert pc.host == "only1"
+    await pool.release(pc)
+    await pool.close()
