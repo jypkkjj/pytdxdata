@@ -11,6 +11,8 @@
   - 修复 `has_real_inflight` 将 `_idle` 闲置冷却连接误判为在途借出导致的 30 秒死等；全员冷却且无在途借出时直接复用现成 `cooled_idle` 连接。
   - `Paginator._worker` 退出即刻归还持有连接并在收尾补页前排空释放全部 `slots`，放宽重试取连超时至 `max(5.0, pool.timeout * 2)`；当 `strict=True` 且仍有未取回的低偏移页时改为抛 `PoolTimeoutError`，不再静默留空。
   - `_bulk_bars` 在少连接池（`len(held) <= 4`）下将流水线深度收敛为 `min(pipeline, 16)` 并放宽 `execute_pipeline` 超时至 `max(timeout * 2, 12.0)`，减少单节点误判超时退化。
+- **调度器 `Ctrl-C` 优雅快速退出**（`tdx_ddb/scheduler.py`）：
+  - `Scheduler.start()` 改为守护线程，`Scheduler.shutdown(timeout=3.0)` 限时等待退场，避免同步任务运行中按 `Ctrl-C` 时无上限阻塞；首次 `SIGINT` 后恢复默认 `KeyboardInterrupt` 处理器，支持二次按键强制退出。
 - **测试**：在 `tests/test_pool.py`、`tests/test_api.py` 与 `tests/test_failover.py` 新增 4 项回归用例（对应套件 229 项用例全部通过）。
 
 ## [Unreleased] - 2026-12-13

@@ -177,14 +177,14 @@ class Scheduler:
         if self._active:
             return
         self._active = True
-        self._hand = threading.Thread(target=self._run, name="tdx-scheduler")
+        self._hand = threading.Thread(target=self._run, name="tdx-scheduler", daemon=True)
         self._hand.start()
 
-    def shutdown(self) -> None:
-        """停止后台调度线程并等待退出。"""
+    def shutdown(self, timeout: float | None = 3.0) -> None:
+        """停止后台调度线程并等待退出（默认最多等 ``timeout`` 秒）。"""
         self._active = False
         if self._hand is not None:
-            self._hand.join()
+            self._hand.join(timeout=timeout)
         self._hand = None
         self._preTime = None
 
@@ -420,9 +420,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     stopping = False
 
-    def _stop(_signum: int, _frame: object = None) -> None:
+    def _stop(signum: int, _frame: object = None) -> None:
         nonlocal stopping
         stopping = True
+        if signum == signal.SIGINT:
+            # 再次 Ctrl-C 时立即触发默认 KeyboardInterrupt，避免任务收尾期卡死终端
+            signal.signal(signal.SIGINT, signal.default_int_handler)
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
@@ -430,9 +433,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         while not stopping:
             time.sleep(1.0)
+    except KeyboardInterrupt:
+        pass
     finally:
         log.info("收到退出信号，正在关闭调度器...")
-        go.shutdown()
+        go.shutdown(timeout=3.0)
     return 0
 
 
