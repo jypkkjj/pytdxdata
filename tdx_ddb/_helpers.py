@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -101,6 +102,36 @@ def sql_string_list(values: Sequence[str]) -> str:
     return "[" + ",".join(sql_string_literal(str(v)) for v in values) + "]"
 
 
+def _is_chunk_lock_error(exc: BaseException) -> bool:
+    msg = str(exc)
+    return (
+        "ChunkInTransaction" in msg
+        or "RefId:S00002" in msg
+        or "locked and in use by transaction" in msg
+    )
+
+
+def _run_with_chunk_lock_retry[T](fn: Callable[[], T], *, max_retries: int = 5) -> T:
+    """遇到 DolphinDB 瞬时分区写锁 ``<ChunkInTransaction>`` 时退避重试。"""
+    delay = 0.25
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt >= max_retries or not _is_chunk_lock_error(exc):
+                raise
+            log.warning(
+                "DolphinDB 分区暂时被事务锁定，%.2fs 后第 %d/%d 次重试: %s",
+                delay,
+                attempt + 1,
+                max_retries,
+                str(exc)[:120],
+            )
+            time.sleep(delay)
+            delay = min(4.0, delay * 2)
+    raise AssertionError("unreachable")
+
+
 def append_dataframe(
     session: Any,
     db_path: str,
@@ -122,7 +153,7 @@ def append_dataframe(
     written = 0
     for start in range(0, total, max(1, chunk_rows)):
         chunk = df.iloc[start : start + chunk_rows]
-        appender.append(chunk)
+        _run_with_chunk_lock_retry(lambda c=chunk: appender.append(c))
         written += len(chunk)
     return written
 
@@ -183,7 +214,8 @@ def delete_by_where(
     db_q = sql_string_literal(db_path)
     tbl_q = sql_string_literal(table_name)
     clause = f" where {where_sql}" if where_sql else ""
-    conn.run(f"pt = loadTable({db_q}, {tbl_q}); delete from pt{clause}")
+    sql = f"pt = loadTable({db_q}, {tbl_q}); delete from pt{clause}"
+    _run_with_chunk_lock_retry(lambda: conn.run(sql))
 
 
 def query_extra_table(

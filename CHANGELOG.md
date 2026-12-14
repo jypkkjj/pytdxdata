@@ -13,7 +13,9 @@
   - `_bulk_bars` 在少连接池（`len(held) <= 4`）下将流水线深度收敛为 `min(pipeline, 16)` 并放宽 `execute_pipeline` 超时至 `max(timeout * 2, 12.0)`，减少单节点误判超时退化。
 - **调度器 `Ctrl-C` 优雅快速退出**（`tdx_ddb/scheduler.py`）：
   - `Scheduler.start()` 改为守护线程，`Scheduler.shutdown(timeout=3.0)` 限时等待退场，避免同步任务运行中按 `Ctrl-C` 时无上限阻塞；首次 `SIGINT` 后恢复默认 `KeyboardInterrupt` 处理器，支持二次按键强制退出。
-- **测试**：在 `tests/test_pool.py`、`tests/test_api.py` 与 `tests/test_failover.py` 新增 4 项回归用例（对应套件 229 项用例全部通过）。
+- **DolphinDB 分区事务锁冲突自动退避重试**（`tdx_ddb/_helpers.py`）：
+  - 为 `append_dataframe` 与 `delete_by_where` 新增 `_run_with_chunk_lock_retry`（遇 `<ChunkInTransaction>` / `RefId:S00002` 自动退避重试最多 5 次），防止并发写入同一分区时直接打断整轮同步。
+- **测试**：在 `tests/test_pool.py`、`tests/test_api.py`、`tests/test_failover.py` 与 `tests/test_tdx_ddb.py` 新增回归用例（对应 `test_tdx_ddb.py` 25 项及连接池/分页全套用例均通过）。
 
 ## [Unreleased] - 2026-12-13
 

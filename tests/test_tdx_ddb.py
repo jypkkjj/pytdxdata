@@ -1335,3 +1335,30 @@ def test_extra_datasets_roundtrip_and_idempotency(fake_ddb: FakeDdbSession):
 
     save_index_members(["sh000300"], date="2026-12-08", td=td, config=cfg)
     assert get_index_members("sh000300", trading_date="2026-12-08", config=cfg)["symbol"].iloc[0] == "sz000001"
+
+
+def test_append_dataframe_retries_chunk_in_transaction(monkeypatch: pytest.MonkeyPatch):
+    """遇到 DolphinDB 瞬时 ChunkInTransaction 锁冲突时应自动退避重试而非直接崩掉整轮同步。"""
+    import dolphindb as ddb
+
+    from tdx_ddb import _helpers
+
+    calls = 0
+
+    class _FlakyAppender:
+        def __init__(self, **kw: Any) -> None:
+            self.kw = kw
+
+        def append(self, chunk: pd.DataFrame) -> None:
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise RuntimeError(
+                    "<ChunkInTransaction>The openChunks operation failed because the chunk "
+                    "'/tdx_min/202612M/Key0/94u' is currently locked and in use by transaction 43334. RefId:S00002"
+                )
+
+    monkeypatch.setattr(ddb, "TableAppender", _FlakyAppender)
+    monkeypatch.setattr(_helpers.time, "sleep", lambda _: None)
+    written = _helpers.append_dataframe(None, "dfs://tdx_min", "min_30", pd.DataFrame([{"x": 1}]))
+    assert written == 1 and calls == 3
