@@ -2,6 +2,17 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] - 2026-12-23
+
+### 修复与优化
+
+- **标准 K 线 `0x010C` 退化空壳自动降级至 MAC `0x122E`**（`src/pytdxdata/api.py`）：
+  - 针对通达信服务端将旧版标准 K 线协议 `0x010C`（`GetSecurityBarsCmd` / `GetIndexBarsCmd`）退化返回 2 字节空壳、且 `std` 探活为空回退到仅支持 MAC K 线节点导致的 `TdxDecodeError: K线响应为空` 全量失败问题，新增实例级 `_std_kline_fallback_mac` 与 `_kline_route()` / `_activate_mac_kline_fallback()`。
+  - `_probe_bar`、`_kline_newest_at_zero` 与 `_bar_total` 遇 `TdxDecodeError` 或 `PoolTimeoutError` 时自动切换至 `MacKlineCmd` 重试，并按真实生效通道写入方向缓存。
+  - `_bars_bulk` 与 `_bulk_channel` 在探测触发降级后立即刷新为 `_mac_pool` 与 MAC 页长；`_bulk_bars` 在流水线中途遇 `TdxDecodeError` 时立即中止向 STD 池重试，将未完成标的直接交给 `_mac_pool` 批量流水线重抓。
+  - `_bars_one` 在标准分页遇 `TdxDecodeError` / `PoolTimeoutError` 时自动降级并改走 `_fetch_mac_bars_serial` 重试。
+- **测试**：在 `tests/test_failover.py` 新增 3 项回归用例（带 `start_date` 批量、无 `start_date` 流水线中途降级及单标的降级）；`test_failover.py`（12 项）及其他 9 个关联测试文件（221 项）合计 233 项均通过，并已完成 `103.251.85.94` 实时 200 只日线降级验证（`fallback=True`，200/200 标的共 399 行）。
+
 ## [Unreleased] - 2026-12-14
 
 ### 修复与优化

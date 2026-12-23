@@ -22,6 +22,7 @@ import pytest
 from pytdxdata import TdxData
 from pytdxdata.models import KlinePeriod, SecurityBar
 from pytdxdata.pool.pool import DynamicPool, PoolTimeoutError
+from pytdxdata.protocol.commands.base import TdxDecodeError
 from pytdxdata.scheduler.paginator import PageSpec, Paginator
 
 NEWEST = datetime.datetime.now().replace(microsecond=0)  # noqa: DTZ001
@@ -388,3 +389,129 @@ async def test_paginator_releases_finished_worker_slots_before_tail_repair():
     got = await pag.fetch_all(lambda s, c: (s, c), PageSpec(page_size=100, total=300))
     assert len(got) == 300
     assert pool.active == 0
+
+
+# ====================================================================== #
+# 四、标准 0x010C K 线退化空壳 → 自动降级 MAC 0x122E
+# ====================================================================== #
+
+class _StdBrokenMacOkConn:
+    """模拟 2026-12-23 现场：STD 0x010C 返回空壳抛 TdxDecodeError，MAC 0x122E 正常。"""
+
+    std_calls = 0
+    mac_cmds: list[str] = []
+
+    def __init__(self, host: str, port: int = 7709, timeout: float = 10.0):
+        self.host = host
+        self._alive = True
+
+    @property
+    def alive(self) -> bool:
+        return self._alive
+
+    async def connect(self) -> None:
+        pass
+
+    async def close(self) -> None:
+        self._alive = False
+
+    def _handle(self, cmd):
+        cls = type(self)
+        name = type(cmd).__name__
+        if name in ("GetSecurityBarsCmd", "GetIndexBarsCmd"):
+            cls.std_calls += 1
+            raise TdxDecodeError("K线响应为空（声称800条但首条解析失败:day datetime 解包失败）")
+        if name == "MacKlineCmd":
+            cls.mac_cmds.append(f"{self.host}:{cmd.code}:{cmd.start}:{cmd.count}")
+            out = []
+            for off in range(cmd.start, cmd.start + cmd.count):
+                when = NEWEST - datetime.timedelta(days=off)
+                out.append(SecurityBar(
+                    market=cmd.market, code=cmd.code, open=10.0, high=10.1, low=9.9,
+                    close=10.0, vol=1000, amount=10000, year=when.year,
+                    month=when.month, day=when.day, hour=15, minute=15))
+            return out
+        return []
+
+    async def execute(self, cmd):
+        return self._handle(cmd)
+
+    async def execute_pipeline(self, cmds, **kwargs):
+        return [self._handle(c) for c in cmds]
+
+
+@pytest.mark.asyncio
+async def test_bulk_bars_start_date_falls_back_from_std_decode_error_to_mac(monkeypatch):
+    """带 start_date 批量抓日线时，_probe_bar 遇到 STD TdxDecodeError 立即降级到 MAC 批量。"""
+    _StdBrokenMacOkConn.std_calls = 0
+    _StdBrokenMacOkConn.mac_cmds = []
+    monkeypatch.setattr("pytdxdata.api.get_standard_hosts", lambda: ["s1"])
+    monkeypatch.setattr("pytdxdata.api.get_mac_hosts", lambda: ["m1"])
+    monkeypatch.setattr("pytdxdata.pool.pool.TdxConnection",
+                        lambda h, p=7709, t=3.0: _StdBrokenMacOkConn(h))
+
+    syms = _syms(16)
+    td = TdxData(cache_dir=None, pool_min=0, pool_max=2)
+    await td.start()
+    try:
+        start_d = (NEWEST - datetime.timedelta(days=2)).date()
+        bars = await td.get_bars(syms, KlinePeriod.DAY, start_date=start_d)
+    finally:
+        await td.close()
+
+    assert td._std_kline_fallback_mac is True
+    # _execute_standard 内部最多重试 3 次（允许换到另一台健康节点），全部失败后触发全局 MAC 降级
+    assert _StdBrokenMacOkConn.std_calls == 3
+    assert td._kline_dir_cache.get("mac") is True
+    assert "standard" not in td._kline_dir_cache
+    assert any(entry.startswith("m1:600000:") for entry in _StdBrokenMacOkConn.mac_cmds)
+    assert any(entry.startswith("m1:600015:") for entry in _StdBrokenMacOkConn.mac_cmds)
+    assert {b.symbol for b in bars} == set(syms)
+
+
+@pytest.mark.asyncio
+async def test_bulk_bars_count_falls_back_mid_pipeline_from_std_to_mac(monkeypatch):
+    """不带 start_date 批量抓日线时，execute_pipeline 抛 TdxDecodeError 立即切 MAC 批量且不重复打 STD。"""
+    _StdBrokenMacOkConn.std_calls = 0
+    _StdBrokenMacOkConn.mac_cmds = []
+    monkeypatch.setattr("pytdxdata.api.get_standard_hosts", lambda: ["s1"])
+    monkeypatch.setattr("pytdxdata.api.get_mac_hosts", lambda: ["m1"])
+    monkeypatch.setattr("pytdxdata.pool.pool.TdxConnection",
+                        lambda h, p=7709, t=3.0: _StdBrokenMacOkConn(h))
+
+    syms = _syms(16)
+    td = TdxData(cache_dir=None, pool_min=0, pool_max=2)
+    await td.start()
+    try:
+        bars = await td.get_bars(syms, KlinePeriod.DAY, count=5)
+    finally:
+        await td.close()
+
+    assert td._std_kline_fallback_mac is True
+    assert _StdBrokenMacOkConn.std_calls == 1, f"STD 应只失败一次，实际 {_StdBrokenMacOkConn.std_calls}"
+    assert len(bars) == 16 * 5
+    assert {b.symbol for b in bars} == set(syms)
+
+
+@pytest.mark.asyncio
+async def test_single_symbol_bars_falls_back_from_std_decode_error_to_mac(monkeypatch):
+    """单只 K 线路径遇到 STD TdxDecodeError 时自动切换至 MAC 串行重试并返回完整数据。"""
+    _StdBrokenMacOkConn.std_calls = 0
+    _StdBrokenMacOkConn.mac_cmds = []
+    monkeypatch.setattr("pytdxdata.api.get_standard_hosts", lambda: ["s1"])
+    monkeypatch.setattr("pytdxdata.api.get_mac_hosts", lambda: ["m1"])
+    monkeypatch.setattr("pytdxdata.pool.pool.TdxConnection",
+                        lambda h, p=7709, t=3.0: _StdBrokenMacOkConn(h))
+
+    td = TdxData(cache_dir=None, pool_min=0, pool_max=2)
+    await td.start()
+    try:
+        bars = await td.get_bars("sh600000", KlinePeriod.DAY, count=5)
+    finally:
+        await td.close()
+
+    assert td._std_kline_fallback_mac is True
+    # Paginator 内部最多重试 3 次后抛出，_bars_one 随即降级到 MAC 串行重试
+    assert _StdBrokenMacOkConn.std_calls == 3
+    assert len(bars) == 5
+    assert all(b.symbol == "sh600000" for b in bars)

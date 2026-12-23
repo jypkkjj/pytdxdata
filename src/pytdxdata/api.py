@@ -444,6 +444,8 @@ class TdxData:
         # K线偏移方向是**通道级属性**（不是每只标的的属性），首次探测后实例内复用：
         # 全市场 5,000 只各探 2 次往返 = 上万次请求，纯属浪费。
         self._kline_dir_cache: dict[str, bool] = {}
+        # 标准 K 线 0x010C 退化返回 2 字节空壳时，自动切换至 MAC 0x122E 通道
+        self._std_kline_fallback_mac: bool = False
         # 不提供 tdxfin/*.dat 报表的标准主机（如仅支持行情的节点对 0x06B9 静默返回空字节）
         self._tdxfin_unsupported_hosts: set[str] = set()
 
@@ -1117,6 +1119,18 @@ class TdxData:
         groups = await asyncio.gather(*(one(s) for s in syms))
         return [b for g in groups for b in g]
 
+    def _kline_route(self, period: KlinePeriod, adjust: Adjust) -> str:
+        """K 线选路：标准 0x010C 退化返回空壳后自动切换至 MAC 0x122E。"""
+        route = route_for("kline", adjust=adjust, period=period)
+        if route == "standard" and self._std_kline_fallback_mac:
+            return "mac"
+        return route
+
+    def _activate_mac_kline_fallback(self, reason: object) -> None:
+        if not self._std_kline_fallback_mac:
+            self._std_kline_fallback_mac = True
+            log.warning("标准 K 线通道 0x010C 不可用 (%s)，自动降级至 MAC 0x122E 通道", reason)
+
     async def _bars_bulk(
         self, syms: Sequence[Symbol], period: KlinePeriod, *,
         start: int, count: int, adjust: Adjust | None,
@@ -1158,6 +1172,8 @@ class TdxData:
         # 偏移方向是通道级属性：探一次（结果按通道缓存，全市场只付一次代价）
         if not await self._kline_newest_at_zero(syms[0], period, adj):
             return None
+        # 若探测阶段触发了 standard -> mac 降级，这里刷新为 MAC 池与页长
+        pool, page = self._bulk_channel(period, adj)
 
         pipe = _auto_pipeline(min(need, page), pipeline)
         got = await self._bulk_bars(pool, make_cmd, syms, 0, need, page, pipe,
@@ -1169,7 +1185,7 @@ class TdxData:
 
     def _bulk_channel(self, period: KlinePeriod, adj: Adjust):
         """批量路径用哪个池 / 单请求最多几根。"""
-        if route_for("kline", adjust=adj, period=period) == "mac":
+        if self._kline_route(period, adj) == "mac":
             return self._mac_pool, _BULK_MAX_COUNT
         return self._std_pool, KLINE_PAGE
 
@@ -1218,18 +1234,27 @@ class TdxData:
             broken = False
             try:
                 while tasks:
+                    if pool is self._std_pool and self._std_kline_fallback_mac:
+                        break
                     batch: list[tuple[Symbol, int, int]] = []
                     while tasks and len(batch) < eff_pipe:
                         batch.append(tasks.popleft())
                     cmds = [make_cmd(s, o, c) for s, o, c in batch]
                     try:
                         res = await pc.execute_pipeline(cmds, timeout=pipe_timeout)
-                    except Exception:
+                    except Exception as exc:
+                        # 若标准 0x010C 返回空壳，触发全局降级并立即停止向 STD 池重试
+                        if isinstance(exc, TdxDecodeError) and pool is self._std_pool:
+                            self._activate_mac_kline_fallback(exc)
+                        broken = True
+                        if pool is self._std_pool and self._std_kline_fallback_mac:
+                            for s, _, _ in batch:
+                                retry[s.text] = s
+                            return
                         # 流水线中途失败 = 响应流已错配，连接作废。
                         # 这一批**立刻放回队首**：其它健康连接会马上接手，
                         # 不必等 gather 结束再串行补（老实现每条重试都要重新
                         # 付一次 RTT，几百只就是十几秒的长尾）。
-                        broken = True
                         again: list[tuple[Symbol, int, int]] = []
                         for item in batch:
                             s = item[0]
@@ -1254,6 +1279,20 @@ class TdxData:
             s, _, _ = tasks.popleft()
             retry.setdefault(s.text, s)
         out = {k: self._finish_bars(v, by_text[k]) for k, v in acc.items()}
+        if retry and pool is self._std_pool and self._std_kline_fallback_mac:
+            mac_syms = list(retry.values())
+
+            def mac_make_cmd(s: Symbol, o: int, c: int):
+                return MacKlineCmd(s.market, s.code, period, adj, o, c)
+
+            mac_pipe = _auto_pipeline(min(count, _BULK_MAX_COUNT), None)
+            mac_out = await self._bulk_bars(
+                self._mac_pool, mac_make_cmd, mac_syms,
+                start, count, _BULK_MAX_COUNT, mac_pipe,
+                period=period, adj=adj,
+            )
+            out.update(mac_out)
+            retry.clear()
         if retry:
             # 尾部兜底也并发做：坏节点把批次吐回来时可能有几十上百只，
             # 串行重试等于把「一台机器卡住」放大成「整批卡住」。
@@ -1282,14 +1321,17 @@ class TdxData:
         if sym.is_ex:
             return await self._bars_ex(sym, period, adj, start, count)
 
-        route = route_for("kline", adjust=adj, period=period)
+        route = self._kline_route(period, adj)
         key = CacheKey("kline", sym.market, sym.code, period.name, start, count, adj.name)
         mk = sym.market
         index = is_cn_index(mk, sym.code)
 
+        def make_mac_cmd(s: int, c: int):
+            return MacKlineCmd(mk, sym.code, period, adj, s, c)
+
         def make_cmd(s: int, c: int):
             if route == "mac":
-                return MacKlineCmd(mk, sym.code, period, adj, s, c)
+                return make_mac_cmd(s, c)
             if index:
                 return GetIndexBarsCmd(mk, sym.code, period, s, c)
             return GetSecurityBarsCmd(mk, sym.code, period, s, c)
@@ -1297,16 +1339,24 @@ class TdxData:
         if route == "mac":
             payload = await self._cache.get_or_fetch(
                 key, lambda: self._fetch_mac_bars_serial(
-                    make_cmd, start + count, start=start, page_size=700,
+                    make_mac_cmd, start + count, start=start, page_size=700,
                 )
             )
         else:
-            payload = await self._cache.get_or_fetch(
-                key, lambda: self._fetch_paginated("std", make_cmd, PageSpec(
-                    page_size=KLINE_PAGE, total=start + count, min_page=100,
-                    start_offset=start,
-                ))
-            )
+            try:
+                payload = await self._cache.get_or_fetch(
+                    key, lambda: self._fetch_paginated("std", make_cmd, PageSpec(
+                        page_size=KLINE_PAGE, total=start + count, min_page=100,
+                        start_offset=start,
+                    ))
+                )
+            except (TdxDecodeError, PoolTimeoutError) as exc:
+                self._activate_mac_kline_fallback(exc)
+                payload = await self._cache.get_or_fetch(
+                    key, lambda: self._fetch_mac_bars_serial(
+                        make_mac_cmd, start + count, start=start, page_size=700,
+                    )
+                )
         bars = unpack_payload(payload)
         return self._finish_bars(bars, sym)
 
@@ -1498,7 +1548,7 @@ class TdxData:
 
         偏移方向是通道级属性，与具体标的无关，首次探测后按通道名缓存在实例上。
         """
-        key = "ex" if sym.is_ex else route_for("kline", adjust=adjust, period=period)
+        key = "ex" if sym.is_ex else self._kline_route(period, adjust)
         cached = self._kline_dir_cache.get(key)
         if cached is not None:
             return cached
@@ -1511,14 +1561,16 @@ class TdxData:
         nxt = await self._probe_bar(sym, period, adjust, 1)
         nxt_dt = _bar_dt(nxt) if nxt is not None else None
         desc = nxt_dt is None or nxt_dt < newest_dt
-        self._kline_dir_cache[key] = desc
+        # 若 _probe_bar 期间发生 standard -> mac 降级，按真实生效的通道名写入缓存
+        eff_key = "ex" if sym.is_ex else self._kline_route(period, adjust)
+        self._kline_dir_cache[eff_key] = desc
         return desc
 
     async def _bar_total(self, sym: Symbol, period: KlinePeriod,
                          adjust: Adjust | None, est: int) -> int:
         """指数扩张找K线总根数上界（探测到越界为止）。"""
         adj = self.default_adjust if adjust is None else adjust
-        route = route_for("kline", adjust=adj, period=period)
+        route = self._kline_route(period, adj)
         max_start = 65_535 if route == "standard" and not sym.is_ex else None
         n = min(est, max_start) if max_start is not None else est
         for _ in range(6):      # 最多放大 64 倍
@@ -1572,7 +1624,7 @@ class TdxData:
                          adjust: Adjust | None, offset: int) -> SecurityBar | None:
         """探测指定偏移量处的单条K线（越界返回 None）。"""
         adj = self.default_adjust if adjust is None else adjust
-        route = route_for("kline", adjust=adj, period=period)
+        route = self._kline_route(period, adj)
         mk = sym.market
         if sym.is_ex:
             cmd = GetExInstrumentBarsCmd(mk, sym.code, int(period), offset, 1)
@@ -1587,6 +1639,17 @@ class TdxData:
             run = self._execute_standard
         try:
             raw = await run(cmd)
+        except (TdxDecodeError, PoolTimeoutError) as exc:
+            if not sym.is_ex and route != "mac":
+                self._activate_mac_kline_fallback(exc)
+                try:
+                    raw = await self._execute_mac(
+                        MacKlineCmd(mk, sym.code, period, adj, offset, 1)
+                    )
+                except (ConnectionError, OSError, asyncio.TimeoutError, TdxDecodeError, PoolTimeoutError):
+                    return None
+            else:
+                return None
         except (ConnectionError, OSError, asyncio.TimeoutError):
             return None
         bars = [
